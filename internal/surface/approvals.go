@@ -608,7 +608,30 @@ func (h *ApprovalHub) fanTerminal(id, sessionID, state, reason, source string) {
 	h.fanTerminalVia(id, sessionID, state, reason, source, "")
 }
 
+// logResolution gives every approval terminal state one unambiguous log
+// line, distinguishing a human's tap (source "custos": the actual
+// approve/deny API call) from the hub resolving a card on its own
+// (source "hub"/"timer"/"shutdown": disconnected, timed out, repeat
+// policy, or hub teardown) — previously indistinguishable without reading
+// the per-session events.jsonl, since neither path logged anything.
+func logResolution(id, sessionID, state, reason, source, via string) {
+	id, sessionID, reason = logSanitize(id), logSanitize(sessionID), logSanitize(reason)
+	switch source {
+	case "hub", "timer", "shutdown":
+		// #nosec G706 -- id/sessionID/reason are logSanitize'd above.
+		stdlog.Printf("approval %s (session %s): AUTO-%s reason=%s", id, sessionID, strings.ToUpper(state), reason)
+	default:
+		viaLabel := logSanitize(via)
+		if viaLabel == "" {
+			viaLabel = "unknown"
+		}
+		// #nosec G706 -- id/sessionID/viaLabel are logSanitize'd above.
+		stdlog.Printf("approval %s (session %s): USER-%s via=%s", id, sessionID, strings.ToUpper(state), viaLabel)
+	}
+}
+
 func (h *ApprovalHub) fanTerminalVia(id, sessionID, state, reason, source, via string) {
+	logResolution(id, sessionID, state, reason, source, via)
 	h.mu.Lock()
 	f := h.fanout
 	ap, ok := h.findLocked(id)
