@@ -27,6 +27,10 @@ const (
 
 	// WSCloseNormal is the standard RFC 6455 normal-closure code (1000).
 	WSCloseNormal uint16 = 1000
+	// WSCloseGoingAway is the RFC 6455 going-away close code (1001), sent to
+	// every live socket when the daemon is stopping so clients reconnect
+	// instead of treating the close as a credential failure.
+	WSCloseGoingAway uint16 = 1001
 	// WSCloseProtocolError is the RFC 6455 protocol-error close code (1002).
 	WSCloseProtocolError uint16 = 1002
 	// WSCloseUnsupportedData is the RFC 6455 unsupported-data close code (1003).
@@ -52,6 +56,9 @@ const (
 	// WSCloseUnauthorized when a session is terminated because the device
 	// its credential is bound to was forgotten (CUSTOS-SPEC amendment v16).
 	WSReasonDeviceForgotten = "device_forgotten"
+	// WSReasonServerShutdown is the close reason paired with WSCloseGoingAway
+	// when the daemon is stopping.
+	WSReasonServerShutdown = "server_shutdown"
 
 	// DefaultWSAuthTimeout is the 5s deadline for the initial auth.hello frame (RPC-SPEC §2).
 	DefaultWSAuthTimeout = 5 * time.Second
@@ -634,6 +641,13 @@ func (s *Server) wsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer rc.Close()
+	// Issue #355: track every upgraded socket (pre-auth included) so a daemon
+	// stop can close them; http.Server.Shutdown never closes hijacked conns.
+	if !s.trackLiveConn(rc) {
+		_ = rc.CloseWithCode(WSCloseGoingAway, WSReasonServerShutdown)
+		return
+	}
+	defer s.untrackLiveConn(rc)
 	if s.wsWriteTimeout > 0 {
 		rc.writeTimeout = s.wsWriteTimeout
 	}
