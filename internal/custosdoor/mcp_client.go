@@ -296,6 +296,72 @@ func (c *Client) Refresh(ctx context.Context, name string) error {
 	}
 }
 
+// PreAuth bridges a turn-level approval to the worker-lane gate for the
+// matching call (issue #357): records that connector+tool is already
+// human-approved, so the MCP-CALL this invocation is about to make does
+// not ask a second time. Best-effort by design — callers must not fail
+// the approval they already granted just because this bridge call
+// errored; on error, the worker-lane gate simply asks normally, exactly
+// as it did before this feature existed. via must be one of the closed
+// CUSTOS-SPEC §6.4b values ("web", "telegram", "device").
+//
+// Uses the persistent session connection (like Status/Refresh) rather
+// than a dedicated connection: unlike Call, this never blocks on an
+// approval hold, so there's no reason to keep c.sess free of it.
+func (c *Client) PreAuth(ctx context.Context, connector, tool, via string) error {
+	if connector == "" || tool == "" || via == "" {
+		return fmt.Errorf("custos: empty connector, tool, or via")
+	}
+
+	c.cmdMu.Lock()
+	defer c.cmdMu.Unlock()
+
+	c.mu.Lock()
+	s := c.sess
+	c.mu.Unlock()
+	if s == nil {
+		return ErrDoorDown
+	}
+
+	select {
+	case <-s.ack:
+	default:
+	}
+
+	_ = s.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+	if _, err := s.conn.Write([]byte("MCP-PREAUTH " + connector + " " + tool + " " + via + "\n")); err != nil {
+		s.conn.Close()
+		return fmt.Errorf("%w: %w", ErrDoorDown, err)
+	}
+
+	ackTimeout := c.opts.AckTimeout
+	if d, ok := ctx.Deadline(); ok {
+		if rem := time.Until(d); rem < ackTimeout && rem > 0 {
+			ackTimeout = rem
+		}
+	}
+	t := time.NewTimer(ackTimeout)
+	defer t.Stop()
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.dead:
+		return ErrDoorDown
+	case <-t.C:
+		s.conn.Close()
+		return errors.New("custos: door ack timed out")
+	case line := <-s.ack:
+		if line == "OK" || strings.HasPrefix(line, "OK ") {
+			return nil
+		}
+		if strings.HasPrefix(line, "ERR ") {
+			return mapMCPErr(strings.TrimPrefix(line, "ERR "))
+		}
+		return fmt.Errorf("custos: unexpected reply %q", truncate(line))
+	}
+}
+
 // Call executes one tool on a connector via doors.sock MCP-CALL per
 // MCP-SPEC §9 (amendment A3): `MCP-CALL <connector> <tool> <args-json>`
 // → `OK <result-json>` | `ERR <reason>`. argsJSON must be a raw JSON

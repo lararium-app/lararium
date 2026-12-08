@@ -594,6 +594,19 @@ func (s *DoorServer) handleClientCommand(client *doorClient, line string) {
 		}
 	}
 
+	// MCP-PREAUTH <connector> <tool> <via> (issue #357): bridges a
+	// turn-level approval to the worker-lane gate for the matching call.
+	if strings.HasPrefix(line, "MCP-PREAUTH ") {
+		parts := strings.Fields(line)
+		if len(parts) != 4 {
+			_ = client.writeRaw([]byte("ERR bad_request\n"))
+			return
+		}
+		if s.handleMcpPreAuth(client, parts[1], parts[2], parts[3]) {
+			return
+		}
+	}
+
 	if s.handleLifecycleCommand(client, line, fields) {
 		return
 	}
@@ -1475,5 +1488,19 @@ func (c *DoorConn) Close() error {
 func (s *DoorServer) handleMcpCall(client *doorClient, connector, tool, args string) bool {
 	DispatchMCPCall(nil, s.railRegistry(), connector, tool, args, client.writeRaw,
 		MCPCallGuard{Vault: s.vaultInstance(), Hub: s.hub, Actor: client.name})
+	return true
+}
+
+// handleMcpPreAuth records a pre-authorization (issue #357): a turn-level
+// approval that just resolved approved for this exact connector+tool,
+// bridging to the worker-lane gate the matching MCP-CALL will hit moments
+// later so the human is asked exactly once. Always answers OK — a missing
+// vault/store degrades to "no bridge", never an error the caller must
+// handle specially (the worker-lane gate still asks normally in that case).
+func (s *DoorServer) handleMcpPreAuth(client *doorClient, connector, tool, via string) bool {
+	if v := s.vaultInstance(); v != nil {
+		v.PreAuth().Put(connector, tool, via)
+	}
+	_ = client.writeRaw([]byte("OK\n"))
 	return true
 }

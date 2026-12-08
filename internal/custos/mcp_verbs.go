@@ -39,6 +39,12 @@ type MCPCallGuard struct {
 	// OnParked is invoked with the minted card ID after card registration
 	// and before blocking on the decision channel (A-4).
 	OnParked func(cardID string)
+	// PreAuth is the pre-authorization bridge store (issue #357): when a
+	// turn-level approval already resolved this exact connector+tool
+	// moments ago, gate() consumes the matching entry and skips the ask
+	// entirely instead of re-prompting for a call the human already
+	// approved once. Nil disables the bridge (falls back to always asking).
+	PreAuth *PreAuthStore
 }
 
 // NewMCPCallGuard builds an MCPCallGuard populated from cfg.AskHoldTimeout
@@ -92,16 +98,19 @@ func (v verdictError) Error() string { return v.reason }
 
 // gate evaluates the H2 checks before any tool byte moves. allow=false
 // carries the frozen reason for the ERR frame; every refusal is
-// audited with the worker-lane audit kinds (§8.1).
-func (g MCPCallGuard) gate(connector, tool string) error {
+// audited with the worker-lane audit kinds (§8.1). On success, viaPreAuth
+// is non-empty iff a turn-level pre-authorization (issue #357) settled
+// the call instead of a fresh worker-lane ask — the caller must audit
+// the allow itself (gate never double-audits a success).
+func (g MCPCallGuard) gate(connector, tool string) (viaPreAuth string, err error) {
 	if g.Vault == nil {
 		// Harness path: no vault, nothing to enforce (mirrors the
 		// `v != nil &&` convention across the door verbs).
-		return nil
+		return "", nil
 	}
 	if !g.Vault.IsUnlocked() {
 		g.auditDenied(connector, tool, "locked")
-		return verdictError{"locked"}
+		return "", verdictError{"locked"}
 	}
 	verdict := VerdictAsk
 	if pe := g.Vault.Policy(); pe != nil {
@@ -116,17 +125,26 @@ func (g MCPCallGuard) gate(connector, tool string) error {
 	}
 	switch verdict {
 	case VerdictAuto:
-		return nil
+		return "", nil
 	case VerdictDeny:
 		g.auditDenied(connector, tool, "verdict")
-		return verdictError{"denied"}
+		return "", verdictError{"denied"}
 	default: // ask (also the fail-closed default for missing policy)
+		if g.PreAuth == nil && g.Vault != nil {
+			g.PreAuth = g.Vault.PreAuth()
+		}
+		if via, ok := g.PreAuth.Consume(connector, tool); ok {
+			// A turn-level approval already resolved this exact
+			// connector+tool moments ago (issue #357) — the human
+			// has already tapped once; do not ask again.
+			return via, nil
+		}
 		if g.Hub == nil && g.Vault != nil {
 			g.Hub = g.Vault.ApprovalHub()
 		}
 		if g.Hub == nil {
 			g.auditDenied(connector, tool, "approval_required")
-			return verdictError{"approval_required"}
+			return "", verdictError{"approval_required"}
 		}
 		hold := g.effectiveHold()
 		review := g.Review
@@ -148,7 +166,7 @@ func (g MCPCallGuard) gate(connector, tool string) error {
 		}
 		if !approved {
 			g.auditDenied(connector, tool, "approval")
-			return verdictError{"denied"}
+			return "", verdictError{"denied"}
 		}
 		// §7 doctrine: policy flipped to deny while the card was held
 		// kills the flow before any upstream byte.
@@ -160,10 +178,10 @@ func (g MCPCallGuard) gate(connector, tool string) error {
 				Host:       connector,
 			}); v2 == VerdictDeny {
 				g.auditDenied(connector, tool, "policy_changed_during_hold")
-				return verdictError{"denied"}
+				return "", verdictError{"denied"}
 			}
 		}
-		return nil
+		return "", nil
 	}
 }
 
@@ -193,6 +211,26 @@ func (g MCPCallGuard) auditAllowed(connector, tool string) {
 		Host:    connector,
 		Tool:    tool,
 		Verdict: "allow",
+	})
+}
+
+// auditAllowedVia records a worker-lane allow settled by a pre-authorized
+// turn approval (issue #357) rather than a fresh worker-lane ask, carrying
+// the via channel the human actually used so the audit trail still shows
+// who said yes.
+func (g MCPCallGuard) auditAllowedVia(connector, tool, via string) {
+	if g.Vault == nil || g.Vault.Audit() == nil {
+		return
+	}
+	_ = g.Vault.Audit().Append(AuditRecord{
+		Kind:    AuditKindWorkerCallAllowed,
+		Cred:    connector,
+		Actor:   g.Actor,
+		Via:     via,
+		Host:    connector,
+		Tool:    tool,
+		Verdict: "allow",
+		Reason:  "preauth",
 	})
 }
 
@@ -374,14 +412,17 @@ func DispatchMCPCall(conn net.Conn, reg *RailRegistry, name, tool, argsJSON stri
 	// H2 gate: lock check + worker-lane policy + audit, before any
 	// execution (mirrors the worker lane; every socket caller
 	// inherits it through this dispatch).
-	if err := guard.gate(trimmedName, trimmedTool); err != nil {
+	if viaPreAuth, err := guard.gate(trimmedName, trimmedTool); err != nil {
 		if writeFn != nil && conn != nil {
 			_ = conn.SetDeadline(time.Time{})
 		}
 		write("ERR " + oneLineReason(err.Error()) + "\n")
 		return true
+	} else if viaPreAuth != "" {
+		guard.auditAllowedVia(trimmedName, trimmedTool, viaPreAuth)
+	} else {
+		guard.auditAllowed(trimmedName, trimmedTool)
 	}
-	guard.auditAllowed(trimmedName, trimmedTool)
 	// Execution deadline: worker exec timeout + 30 s slack (§7 budget anchor).
 	timeout := execTimeout + 30*time.Second
 	if conn != nil {

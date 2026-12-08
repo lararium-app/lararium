@@ -104,6 +104,11 @@ type Vault struct {
 	// injectable token-endpoint forward seam (V13 fake servers).
 	refreshInflight map[string]*refreshCall
 	tokenForward    TokenForwardFunc
+
+	// preAuth bridges a turn-level approval (issue #357) to the
+	// worker-lane MCP-CALL gate this same call will hit moments later,
+	// so the human is asked exactly once. Always non-nil.
+	preAuth *PreAuthStore
 }
 
 // SetOnFirstUnlock registers a hook triggered asynchronously after the first successful unlock of the boot.
@@ -131,6 +136,7 @@ func NewVault(stateDir string, timeout time.Duration) *Vault {
 		audit:     audit,
 		snapshots: NewSnapshotManager(stateDir),
 		policy:    NewPolicyEngine(stateDir, audit, lockFile),
+		preAuth:   NewPreAuthStore(),
 	}
 }
 
@@ -153,6 +159,14 @@ func (v *Vault) ApprovalHub() *surface.ApprovalHub {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
 	return v.hub
+}
+
+// PreAuth returns the pre-authorization bridge store (issue #357).
+// Always non-nil on a Vault built by NewVault.
+func (v *Vault) PreAuth() *PreAuthStore {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	return v.preAuth
 }
 
 // StateDir returns the state root path.
