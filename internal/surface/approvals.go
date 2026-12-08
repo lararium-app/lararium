@@ -615,14 +615,17 @@ func (h *ApprovalHub) fanTerminal(id, sessionID, state, reason, source string) {
 // policy, or hub teardown) — previously indistinguishable without reading
 // the per-session events.jsonl, since neither path logged anything.
 func logResolution(id, sessionID, state, reason, source, via string) {
+	id, sessionID, reason = logSanitize(id), logSanitize(sessionID), logSanitize(reason)
 	switch source {
 	case "hub", "timer", "shutdown":
+		// #nosec G706 -- id/sessionID/reason are logSanitize'd above.
 		stdlog.Printf("approval %s (session %s): AUTO-%s reason=%s", id, sessionID, strings.ToUpper(state), reason)
 	default:
-		viaLabel := via
+		viaLabel := logSanitize(via)
 		if viaLabel == "" {
 			viaLabel = "unknown"
 		}
+		// #nosec G706 -- id/sessionID/viaLabel are logSanitize'd above.
 		stdlog.Printf("approval %s (session %s): USER-%s via=%s", id, sessionID, strings.ToUpper(state), viaLabel)
 	}
 }
