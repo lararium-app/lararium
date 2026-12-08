@@ -126,6 +126,19 @@ func startCustosDoor(ctx context.Context, cfg CustosConfig, bridge *nuntius.Brid
 		// Issue #142: an "Always: allow connector" action on a worker ask card
 		// mints the connector-wide auto rule (<connector>/* -> auto).
 		srv.SetConnectorTrustHook(turnConnectorTrustMinter(srv, client))
+		// Issue #357: a plain (non-"Always") allow on a turn card for an
+		// MCP connector tool call bridges to custosd's independent
+		// worker-lane gate, so the human is asked exactly once instead
+		// of twice for the same call. Best-effort — PreAuth's own error
+		// is swallowed by design (surface.runMCPPreAuthHook logs it);
+		// the worker-lane gate still asks normally if the bridge misses.
+		srv.SetMCPPreAuthHook(func(connector, tool, via string) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := client.PreAuth(ctx, connector, tool, via); err != nil {
+				log.Printf("WARN mcp preauth bridge %s/%s: %v", connector, tool, err)
+			}
+		})
 	}
 	if hub != nil {
 		var decider PolicyDecider

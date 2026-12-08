@@ -469,6 +469,18 @@ func (s *Server) SetConnectorTrustHook(f func(toolName string) error) {
 	}
 }
 
+// SetMCPPreAuthHook registers the hook that bridges a resolved turn-card
+// approval for an MCP connector tool call to custosd's worker-lane gate,
+// so the human is asked exactly once instead of twice (issue #357).
+func (s *Server) SetMCPPreAuthHook(f func(connector, tool, via string)) {
+	s.custosMu.RLock()
+	ap := s.approvals
+	s.custosMu.RUnlock()
+	if ap != nil {
+		ap.SetMCPPreAuthHook(f)
+	}
+}
+
 func (s *Server) getAlwaysRuleHook() func(toolName string) error {
 	s.alwaysMu.RLock()
 	defer s.alwaysMu.RUnlock()

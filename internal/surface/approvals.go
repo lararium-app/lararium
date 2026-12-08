@@ -104,6 +104,7 @@ type ApprovalHub struct {
 	observers                map[int64]func(*CustosCard, *CustosGone)
 	obsSeq                   int64
 	connectorTrustHook       func(toolName string) error
+	mcpPreAuthHook           func(connector, tool, via string)
 	registerCustosNamedCalls int
 	repeatCalls              map[string]*approval // #348: (session,turn,tool,args) → card
 }
@@ -122,6 +123,37 @@ func (h *ApprovalHub) SetFastiVerdictHook(hook FastiVerdictHook) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.fastiVerdictHook = hook
+}
+
+// SetMCPPreAuthHook registers a callback fired whenever a turn card for an
+// MCP connector tool call (name "mcp__<connector>__<tool>") settles
+// approved (issue #357): bridges the decision to custosd's independent
+// worker-lane gate so the human is asked exactly once instead of twice
+// for the same call. connector/tool are parsed from the approval name;
+// via is the channel the human actually used ("web"/"telegram"/"device").
+// Best-effort: the hook's own error is logged and otherwise ignored — a
+// failed bridge degrades to the pre-#357 behavior (worker-lane asks
+// again), never to a skipped approval.
+func (h *ApprovalHub) SetMCPPreAuthHook(hook func(connector, tool, via string)) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.mcpPreAuthHook = hook
+}
+
+// mcpConnectorTool parses the "mcp__<connector>__<tool>" tool-name
+// convention (cmd/hearthd/mcpwiring.go) used for every MCP connector rail
+// tool. ok is false for any other shape (nothing to bridge).
+func mcpConnectorTool(name string) (connector, tool string, ok bool) {
+	const prefix = "mcp__"
+	if !strings.HasPrefix(name, prefix) {
+		return "", "", false
+	}
+	rest := strings.TrimPrefix(name, prefix)
+	idx := strings.Index(rest, "__")
+	if idx <= 0 || idx == len(rest)-2 {
+		return "", "", false
+	}
+	return rest[:idx], rest[idx+2:], true
 }
 
 // SetClock installs a deterministic clock for approval timers (used by tests).
@@ -686,6 +718,21 @@ func runTrustHook(hook func(string) error, tool string) (err error) {
 	return hook(tool)
 }
 
+// runMCPPreAuthHook runs the MCP pre-authorization bridge hook (issue
+// #357), recovering a panic the same way runTrustHook does. Unlike
+// runTrustHook, there is deliberately no error return: a failed or
+// panicking bridge call must never fail the approval the human already
+// granted — it only means the worker-lane gate will ask again, exactly
+// as it did before this feature existed.
+func runMCPPreAuthHook(hook func(connector, tool, via string), connector, tool, via string) {
+	defer func() {
+		if r := recover(); r != nil {
+			stdlog.Printf("surface: mcp preauth hook for %s/%s panicked: %s", logSanitize(connector), logSanitize(tool), logSanitize(fmt.Sprint(r)))
+		}
+	}()
+	hook(connector, tool, via)
+}
+
 func (h *ApprovalHub) resolveTimeout(id string) {
 	h.mu.Lock()
 	ap, ok := h.findLocked(id)
@@ -846,6 +893,9 @@ func (h *ApprovalHub) ResolveScopeVia(sessionID, id string, allow bool, source, 
 
 	toolName := ap.name
 	trustHook := h.connectorTrustHook
+	mcpConnector, mcpTool, isMCPTool := mcpConnectorTool(toolName)
+	isTurnCard := ap.cred == "" && ap.cell == ""
+	preAuthHook := h.mcpPreAuthHook
 
 	state, reason := "denied", "denied"
 	if allow {
@@ -903,6 +953,25 @@ func (h *ApprovalHub) ResolveScopeVia(sessionID, id string, allow bool, source, 
 		// by commit time.
 		ap.settledAt = h.nowLocked()
 		ap.deliver(true)
+		h.mu.Unlock()
+		h.fanTerminalVia(id, sessionID, state, reason, source, via)
+		return 200, nil
+	}
+
+	if allow && isMCPTool && isTurnCard && preAuthHook != nil {
+		// Claim (not deliver) before unlocking so a competing resolve
+		// during the bridge call sees non-pending and 410s, mirroring
+		// the connector-trust-mint claim above — the bridge call must
+		// never run concurrently with another resolve of the same card.
+		if !ap.stamp(state, reason, source, h.nowLocked()) {
+			return h.lateResolveLocked(id, sessionID, via, ap, allow)
+		}
+		ap.via = via
+		h.mu.Unlock()
+		runMCPPreAuthHook(preAuthHook, mcpConnector, mcpTool, via)
+		h.mu.Lock()
+		ap.settledAt = h.nowLocked()
+		ap.deliver(allow)
 		h.mu.Unlock()
 		h.fanTerminalVia(id, sessionID, state, reason, source, via)
 		return 200, nil
