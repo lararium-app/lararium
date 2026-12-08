@@ -1,6 +1,7 @@
 package surface
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log"
@@ -164,6 +165,16 @@ type Server struct {
 	// amendment v16, issue #344).
 	rpcDeviceMu    sync.Mutex
 	rpcDeviceConns map[string]map[*RPCConn]struct{}
+
+	// Daemon-stop plumbing (issue #355): stopCtx is the http.Server base
+	// context (cancelled on stop so SSE streams return) and liveConns holds
+	// every upgraded WebSocket so stop can close them.
+	stopOnce   sync.Once
+	stopCtx    context.Context //nolint:containedctx // http.Server BaseContext source, cancelled once on daemon stop
+	stopCancel context.CancelFunc
+	liveMu     sync.Mutex
+	liveConns  map[*RPCConn]struct{}
+	liveClosed bool
 
 	verdictWg sync.WaitGroup
 }

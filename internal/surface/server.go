@@ -220,6 +220,9 @@ func (s *Server) newHTTPServer(h http.Handler) *http.Server {
 		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
 			return context.WithValue(ctx, http.LocalAddrContextKey, c.LocalAddr())
 		},
+		// BaseContext lets a daemon stop cancel every request context at once
+		// so open SSE streams return (issue #355).
+		BaseContext: func(net.Listener) context.Context { return s.shutdownContext() },
 		// WriteTimeout is deliberately zero: Go's http.Server does not support WriteIdleTimeout;
 		// WriteTimeout bounds the entire response write duration, which would terminate long-lived
 		// SSE turn streams (/v1/sessions/{id}/messages) and custody card feeds (/v1/custos/cards/events).
@@ -278,6 +281,12 @@ func (s *Server) ListenAndServe() error {
 		s.Hub.Shutdown()
 	}
 	s.Drain()
+	// Issue #355: Shutdown never closes hijacked WebSockets and cannot end
+	// SSE streams on its own — close them first so it returns promptly
+	// instead of burning the whole drain deadline and exiting non-zero.
+	if n := s.closeLiveConns(); n > 0 {
+		log.Printf("shutdown: closed %d live websocket(s)", n)
+	}
 	drainCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(drainCtx); err != nil {
