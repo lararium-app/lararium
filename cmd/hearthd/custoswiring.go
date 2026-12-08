@@ -133,9 +133,9 @@ func startCustosDoor(ctx context.Context, cfg CustosConfig, bridge *nuntius.Brid
 		// is swallowed by design (surface.runMCPPreAuthHook logs it);
 		// the worker-lane gate still asks normally if the bridge misses.
 		srv.SetMCPPreAuthHook(func(connector, tool, via string) {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			preAuthCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
-			if err := client.PreAuth(ctx, connector, tool, via); err != nil {
+			if err := client.PreAuth(preAuthCtx, connector, tool, via); err != nil {
 				log.Printf("WARN mcp preauth bridge %s/%s: %v", connector, tool, err)
 			}
 		})
