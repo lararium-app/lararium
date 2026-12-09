@@ -506,6 +506,19 @@ func TestDevicesRegister_SuccessApproval(t *testing.T) {
 		return err == nil && dev.DisplayName == "Pixel Nine"
 	})
 
+	// The handler writes the audit line after the record is persisted, so the
+	// record being visible does not mean the audit line is.
+	waitFor(t, "device_registered audit", func() bool {
+		e.door.mu.Lock()
+		defer e.door.mu.Unlock()
+		for i, k := range e.door.auditKinds {
+			if k == AuditKindDeviceRegistered && e.door.audited[i].DeviceID == "pixel-9" {
+				return true
+			}
+		}
+		return false
+	})
+
 	// Verify audit
 	e.door.mu.Lock()
 	foundAudit := false
