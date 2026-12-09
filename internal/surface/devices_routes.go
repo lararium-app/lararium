@@ -580,61 +580,20 @@ func (s *Server) deviceRailsPatchHandler(w http.ResponseWriter, r *http.Request,
 	writeJSONAny(w, http.StatusAccepted, map[string]string{"device_id": id, "rail": req.Rail, "card_id": cardID})
 }
 
-// deviceDeleteHandler serves DELETE /v1/devices/<id>.
+// deviceDeleteHandler serves DELETE /v1/devices/<id>. The removal itself lives in
+// forgetDevice, shared with the local control socket.
 func (s *Server) deviceDeleteHandler(w http.ResponseWriter, _ *http.Request, id string) {
-	door := s.getDeviceDoor()
-	if door == nil {
-		s.error(w, "devices door unavailable", http.StatusServiceUnavailable)
-		return
-	}
-	if err := door.ValidateID(id); err != nil {
-		s.error(w, "not found", http.StatusNotFound)
-		return
-	}
-
-	dev, err := door.Get(id)
-	displayName := id
-	if err == nil {
-		displayName = dev.DisplayName
-	}
-
-	if err := door.Forget(id); err != nil {
-		s.error(w, "forget failed: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	if s.Store != nil {
-		if revoked, rerr := s.Store.RevokeDevice(id); rerr != nil {
-			log.Printf("surface: failed to revoke tokens bound to device %s: %v", logSanitize(id), rerr) //nolint:gosec // logSanitize neutralizes control chars
-		} else {
-			log.Printf("surface: revoked %d token(s) bound to device %s", revoked, logSanitize(id))
+	if _, err := s.forgetDevice(id, "surface"); err != nil {
+		switch {
+		case errors.Is(err, errDevicesUnavailable):
+			s.error(w, "devices door unavailable", http.StatusServiceUnavailable)
+		case errors.Is(err, errDeviceBadID):
+			s.error(w, "not found", http.StatusNotFound)
+		default:
+			s.error(w, err.Error(), http.StatusInternalServerError)
 		}
+		return
 	}
-
-	if s.devicesBroker != nil {
-		s.devicesBroker.CloseStream(id)
-	}
-
-	// CUSTOS-SPEC amendment v16 (issue #344): forget revokes live authority.
-	// Terminate every RPC session that auth.hello'd with a credential bound
-	// to this device; sockets are closed with the registry lock released.
-	if n := s.closeDeviceConns(id); n > 0 {
-		log.Printf("surface: terminated %d live session(s) for forgotten device %s", n, logSanitize(id))
-	}
-
-	s.devicePendingMu.Lock()
-	delete(s.devicePending, id)
-	s.devicePendingMu.Unlock()
-
-	s.pokeDeviceRail()
-
-	payload := DeviceAuditPayload{
-		DeviceID:    id,
-		DisplayName: displayName,
-		Actor:       "surface",
-	}
-	_ = door.Audit(AuditKindDeviceForgotten, payload)
-
 	w.WriteHeader(http.StatusNoContent)
 }
 

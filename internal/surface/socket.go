@@ -134,6 +134,8 @@ func (s *Server) handleSocketConn(conn net.Conn, reload func() error) {
 		s.handleBackupSocket(conn, cmd)
 	case cmd == "FASTI" || strings.HasPrefix(cmd, "FASTI ") || strings.HasPrefix(cmd, "FASTI\t") || strings.HasPrefix(cmd, "FASTI{"):
 		s.handleFastiSocket(conn, cmd)
+	case isDevicesSocketCmd(cmd):
+		s.handleDevicesSocket(conn, cmd)
 	default:
 		fmt.Fprint(conn, "ERR unknown command\n")
 	}

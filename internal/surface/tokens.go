@@ -229,6 +229,44 @@ func (s *TokenStore) RevokeLabel(label string) (int, error) {
 	return removed, nil
 }
 
+// RevokeDeviceTokens drops every device-bound credential — entries minted by
+// the pairing handler (kind device) or carrying a device binding — and returns
+// the number removed. Ordinary API/web credentials (CLI-minted tokens) are
+// never touched. It backs "forget all devices": after the per-device removal
+// it sweeps any credential whose device record is already gone, so no paired
+// device can keep authenticating.
+func (s *TokenStore) RevokeDeviceTokens() (int, error) {
+	unlock, err := s.lock(syscall.LOCK_EX)
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
+
+	entries, err := s.readEntries()
+	if err != nil {
+		return 0, err
+	}
+
+	removed := 0
+	newEntries := make([]tokenEntry, 0, len(entries))
+	for _, e := range entries {
+		if e.Kind == TokenKindDevice || e.DeviceID != "" {
+			removed++
+		} else {
+			newEntries = append(newEntries, e)
+		}
+	}
+
+	if removed == 0 {
+		return 0, nil
+	}
+
+	if err := s.writeEntries(newEntries); err != nil {
+		return 0, err
+	}
+	return removed, nil
+}
+
 // RevokeDevice drops every entry bound to deviceID and returns the number of
 // entries removed. An empty deviceID is a no-op so unbound credentials are
 // never swept accidentally.
