@@ -3,6 +3,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -261,14 +262,11 @@ func flagWasSet(name string) bool {
 func main() {
 	// LARARIUM_CONFIG lets container images set the config path once;
 	// the flag still wins when given.
-	defaultCfg := "lararium.yaml"
-	if e := os.Getenv("LARARIUM_CONFIG"); e != "" {
-		defaultCfg = e
-	}
+	defaultCfg := cmp.Or(os.Getenv("LARARIUM_CONFIG"), "lararium.yaml")
 	cfgPath := flag.String("config", defaultCfg, "path to lararium.yaml (default resolves $LARARIUM_CONFIG, ./lararium.yaml, then /etc/lararium/lararium.yaml)")
 	modelFlag := flag.String("model", "", "override: model ref for this run")
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: hearthd [options] [command]\n\nCommands:\n  serve\n  setup\n  token create <label> [--expires-in <duration>] | revoke [--by-label] <id-prefix-or-label> | list\n  keys list|set|rm\n  pair\n  backup create|list|verify|extract-config\n  restore <file> --to <dir> | --replace <dir> --yes [--no-safety]\n  job add|list|pause|resume|remove|run|edit\n  goal new|list|pause|resume|cancel|close\n\n%s\n\nOptions:\n", backup.SecretsHonestyLine)
+		fmt.Fprintf(os.Stderr, "Usage: hearthd [options] [command]\n\nCommands:\n  serve\n  setup\n  token create <label> [--expires-in <duration>] | revoke [--by-label] <id-prefix-or-label> | list\n  keys list|set|rm\n  pair\n  devices list|forget <id>|forget --all\n  backup create|list|verify|extract-config\n  restore <file> --to <dir> | --replace <dir> --yes [--no-safety]\n  job add|list|pause|resume|remove|run|edit\n  goal new|list|pause|resume|cancel|close\n\n%s\n\nOptions:\n", backup.SecretsHonestyLine)
 		flag.PrintDefaults()
 	}
 
@@ -326,6 +324,8 @@ func main() {
 			}
 			pairCmd(*cfgPath, args[1:])
 			return
+		case "devices":
+			devicesMain(*cfgPath, args[1:]) // exits
 		case "backup":
 			if hasHelpFlag(args[1:]) {
 				backupHelp(args[1:])
