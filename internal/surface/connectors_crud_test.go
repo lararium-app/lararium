@@ -229,13 +229,13 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Fatalf("timed out waiting for %s", what)
 }
 
-func captureLog(t *testing.T) *bytes.Buffer {
+func captureLog(t *testing.T) *lockedBuf {
 	t.Helper()
 	var mu sync.Mutex
 	buf := &lockedBuf{mu: &mu}
 	log.SetOutput(buf)
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
-	return &buf.Buffer
+	return buf
 }
 
 type lockedBuf struct {
@@ -248,6 +248,16 @@ func (b *lockedBuf) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.Buffer.Write(p)
+}
+
+// String reads under the same lock Write takes. Test polls race against
+// production journal lines (e.g. the AUTO-* line resolveTimeout emits
+// while a timeout subtest waits): returning &buf.Buffer here would hand
+// out an unlocked view and trip the race detector.
+func (b *lockedBuf) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.Buffer.String()
 }
 
 // secretCfg is a valid stdio config laden with fixture secrets in every
