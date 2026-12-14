@@ -67,7 +67,9 @@ func ParseRecipient(s string) (age.Recipient, error) {
 	if !strings.HasPrefix(s, "age1") {
 		return nil, fmt.Errorf("invalid recipient %q: must start with age1", s)
 	}
-	return age.ParseX25519Recipient(s)
+	// X25519 parsing stays: every backup identity on disk is X25519.
+	// Hybrid migration is tracked separately, not a parse-path change.
+	return age.ParseX25519Recipient(s) //nolint:staticcheck // SA1019: format compatibility; see post-quantum migration issue
 }
 
 // ParseRecipients parses a slice of age1... recipient strings.
@@ -247,7 +249,9 @@ func Keygen(identityPath string) (string, error) {
 	if _, err := os.Stat(identityPath); err == nil {
 		return "", fmt.Errorf("identity file exists: %s (refusing to overwrite)", identityPath)
 	}
-	id, err := age.GenerateX25519Identity()
+	// New identities stay X25519 until the documented format migration
+	// lands; flipping keygen silently would split backup compatibility.
+	id, err := age.GenerateX25519Identity() //nolint:staticcheck // SA1019: format continuity; see post-quantum migration issue
 	if err != nil {
 		return "", err
 	}

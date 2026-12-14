@@ -92,6 +92,7 @@ func TestBK19_SealRoundTrip(t *testing.T) {
 	cfgPath := createTestConfig(t, home)
 
 	// 1. Generate identity & recipient
+	//nolint:staticcheck // SA1019: exercises the legacy X25519 seal format that must keep working
 	id, err := age.GenerateX25519Identity()
 	if err != nil {
 		t.Fatalf("generate identity: %v", err)
@@ -162,6 +163,7 @@ func TestBK19_SealRoundTrip(t *testing.T) {
 	}
 
 	// Wrong secret refusal (not garbage)
+	//nolint:staticcheck // SA1019: exercises the legacy X25519 seal format that must keep working
 	wrongId, _ := age.GenerateX25519Identity()
 	wrongKeyPath := filepath.Join(tmpDir, "wrong.key")
 	_ = os.WriteFile(wrongKeyPath, []byte(wrongId.String()+"\n"), 0o600)
@@ -304,6 +306,7 @@ func TestBK20_CreatePosture(t *testing.T) {
 	}
 
 	// 3. Config encrypt_to honored with zero flags
+	//nolint:staticcheck // SA1019: exercises the legacy X25519 seal format that must keep working
 	id, err := age.GenerateX25519Identity()
 	if err != nil {
 		t.Fatal(err)
@@ -406,6 +409,7 @@ func TestBK21_Compat(t *testing.T) {
 	}
 
 	// 2. Sealed bundles fail cleanly on pre-A4b magic check paths
+	//nolint:staticcheck // SA1019: exercises the legacy X25519 seal format that must keep working
 	id, err := age.GenerateX25519Identity()
 	if err != nil {
 		t.Fatal(err)
@@ -495,6 +499,7 @@ func TestBK23_SafetyBundleSeal(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	//nolint:staticcheck // SA1019: exercises the legacy X25519 seal format that must keep working
 	id, err := age.GenerateX25519Identity()
 	if err != nil {
 		t.Fatal(err)
