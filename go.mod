@@ -1,6 +1,6 @@
 module github.com/lararium-app/lararium
 
-go 1.26.11
+go 1.26.12
 
 require (
 	filippo.io/age v1.4.0
@@ -8,7 +8,7 @@ require (
 	github.com/chromedp/chromedp v0.24.3
 	github.com/modelcontextprotocol/go-sdk v1.9.0
 	golang.org/x/crypto v0.60.0
-	golang.org/x/net v0.63.0
+	golang.org/x/net v0.64.0
 	golang.org/x/sys v0.51.0
 	golang.org/x/term v0.48.0
 	golang.org/x/text v0.44.0
