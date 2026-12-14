@@ -594,15 +594,22 @@ func (s *DoorServer) handleClientCommand(client *doorClient, line string) {
 		}
 	}
 
-	// MCP-PREAUTH <connector> <tool> <via> (issue #357): bridges a
-	// turn-level approval to the worker-lane gate for the matching call.
+	// MCP-PREAUTH <connector> <tool> <via> [dev <slug> [dn <b64>]]
+	// (issue #357; optional attribution tail added by CUSTOS-SPEC
+	// amendment v18): bridges a turn-level approval to the worker-lane
+	// gate for the matching call.
 	if strings.HasPrefix(line, "MCP-PREAUTH ") {
 		parts := strings.Fields(line)
-		if len(parts) != 4 {
+		if len(parts) < 4 {
 			_ = client.writeRaw([]byte("ERR bad_request\n"))
 			return
 		}
-		if s.handleMcpPreAuth(client, parts[1], parts[2], parts[3]) {
+		attr, ok := parsePreAuthTail(parts[3], parts[4:])
+		if !ok {
+			_ = client.writeRaw([]byte("ERR bad_request\n"))
+			return
+		}
+		if s.handleMcpPreAuth(client, parts[1], parts[2], parts[3], attr) {
 			return
 		}
 	}
@@ -722,6 +729,68 @@ func parseVerdictTail(via string, tail []string) (doorAttribution, bool) {
 				return doorAttribution{}, false
 			}
 			attr.userAgent = decoded
+		}
+	}
+
+	return attr, true
+}
+
+// parsePreAuthTail parses the closed optional v18 attribution tail on
+// MCP-PREAUTH:
+//
+//	[dev <slug> [dn <b64>]]
+//
+// It mirrors parseVerdictTail's v15 grammar minus `ua` (the preauth
+// bridge carries no user agent). Keys are parsed strictly pairwise in
+// fixed order (dev before dn); dev/dn are legal only when via == device
+// (dn only after dev). Any unknown key, missing value, duplicate or
+// reordered key, via-illegal key, invalid slug, invalid/padded
+// base64url, or encoded value > 512 bytes returns ok=false
+// (ERR bad_request). A tail-less command parses identically to pre-v18.
+func parsePreAuthTail(via string, tail []string) (doorAttribution, bool) {
+	if len(tail) == 0 {
+		return doorAttribution{}, true
+	}
+	if len(tail)%2 != 0 {
+		return doorAttribution{}, false
+	}
+
+	var attr doorAttribution
+	lastRank := 0
+	hasDev := false
+
+	for i := 0; i < len(tail); i += 2 {
+		key, val := tail[i], tail[i+1]
+		var rank int
+		switch key {
+		case "dev":
+			rank = 1
+		case "dn":
+			rank = 2
+		default:
+			return doorAttribution{}, false
+		}
+		if rank <= lastRank {
+			return doorAttribution{}, false
+		}
+		lastRank = rank
+
+		switch key {
+		case "dev":
+			if via != "device" || !deviceSlugRe.MatchString(val) {
+				return doorAttribution{}, false
+			}
+			attr.deviceID = val
+			hasDev = true
+		case "dn":
+			if via != "device" || !hasDev {
+				return doorAttribution{}, false
+			}
+			decoded, ok := decodeWireBase64URL(val)
+			if !ok {
+				return doorAttribution{}, false
+			}
+			attr.displayName = decoded
 		}
 	}
 
@@ -1497,9 +1566,13 @@ func (s *DoorServer) handleMcpCall(client *doorClient, connector, tool, args str
 // later so the human is asked exactly once. Always answers OK — a missing
 // vault/store degrades to "no bridge", never an error the caller must
 // handle specially (the worker-lane gate still asks normally in that case).
-func (s *DoorServer) handleMcpPreAuth(client *doorClient, connector, tool, via string) bool {
+// The optional attr (CUSTOS-SPEC amendment v18, already grammar-validated
+// by parsePreAuthTail) rides along so the eventual worker_call_allowed
+// line can name the approving device; displayName is sanitized at the
+// audit write, never here.
+func (s *DoorServer) handleMcpPreAuth(client *doorClient, connector, tool, via string, attr doorAttribution) bool {
 	if v := s.vaultInstance(); v != nil {
-		v.PreAuth().Put(connector, tool, via)
+		v.PreAuth().PutAttributed(connector, tool, via, attr.deviceID, attr.displayName)
 	}
 	_ = client.writeRaw([]byte("OK\n"))
 	return true

@@ -3,6 +3,7 @@ package custosdoor
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -309,6 +310,26 @@ func (c *Client) Refresh(ctx context.Context, name string) error {
 // than a dedicated connection: unlike Call, this never blocks on an
 // approval hold, so there's no reason to keep c.sess free of it.
 func (c *Client) PreAuth(ctx context.Context, connector, tool, via string) error {
+	return c.preAuth(ctx, connector, tool, via, Attribution{}, false)
+}
+
+// PreAuthAttributed is PreAuth plus the optional CUSTOS-SPEC amendment
+// v18 per-device tail: `MCP-PREAUTH <connector> <tool> <via> [dev <slug>
+// [dn <b64>]]`. The tail is emitted only for via == device with a
+// daemon-derived DeviceID (validated before the verb is built);
+// DisplayName is control-stripped and capped client-side before
+// base64url encoding (defense in depth; the server re-sanitizes). Zero
+// attribution sends the exact pre-v18 tail-less verb.
+//
+// Mixed-version downgrade: if the tailed verb receives ERR bad_request
+// (a pre-v18 custosd rejects the longer verb outright without recording
+// anything), the client retries ONCE with the tail-less verb so the
+// bridge still lands and only attribution is lost.
+func (c *Client) PreAuthAttributed(ctx context.Context, connector, tool, via string, attr Attribution) error {
+	return c.preAuth(ctx, connector, tool, via, attr, true)
+}
+
+func (c *Client) preAuth(ctx context.Context, connector, tool, via string, attr Attribution, allowTail bool) error {
 	if connector == "" || tool == "" || via == "" {
 		return fmt.Errorf("custos: empty connector, tool, or via")
 	}
@@ -316,11 +337,51 @@ func (c *Client) PreAuth(ctx context.Context, connector, tool, via string) error
 	c.cmdMu.Lock()
 	defer c.cmdMu.Unlock()
 
+	base := "MCP-PREAUTH " + connector + " " + tool + " " + via
+	verb := base
+	hasTail := false
+	if allowTail && via == ViaDevice && attr.DeviceID != "" {
+		if !deviceSlugRe.MatchString(attr.DeviceID) {
+			return fmt.Errorf("%w: invalid device_id", ErrBadRequest)
+		}
+		tail := " dev " + attr.DeviceID
+		if dn := sanitizeClientFreeText(attr.DisplayName, clientDisplayNameCap); dn != "" {
+			tail += " dn " + base64.RawURLEncoding.EncodeToString([]byte(dn))
+		}
+		verb = base + tail
+		hasTail = true
+	}
+
+	line, err := c.sendPreAuthVerb(ctx, verb+"\n")
+	if err != nil {
+		return err
+	}
+	if hasTail && line == "ERR bad_request" {
+		// Pre-v18 custosd: the tailed verb was refused before recording
+		// anything, so retrying tail-less cannot double-record.
+		line, err = c.sendPreAuthVerb(ctx, base+"\n")
+		if err != nil {
+			return err
+		}
+	}
+	if line == "OK" || strings.HasPrefix(line, "OK ") {
+		return nil
+	}
+	if strings.HasPrefix(line, "ERR ") {
+		return mapMCPErr(strings.TrimPrefix(line, "ERR "))
+	}
+	return fmt.Errorf("custos: unexpected reply %q", truncate(line))
+}
+
+// sendPreAuthVerb writes one MCP-PREAUTH frame on the persistent session
+// connection and returns the raw ack line (cmdMu must be held by the
+// caller so the ack cannot interleave with another command).
+func (c *Client) sendPreAuthVerb(ctx context.Context, verb string) (string, error) {
 	c.mu.Lock()
 	s := c.sess
 	c.mu.Unlock()
 	if s == nil {
-		return ErrDoorDown
+		return "", ErrDoorDown
 	}
 
 	select {
@@ -329,9 +390,9 @@ func (c *Client) PreAuth(ctx context.Context, connector, tool, via string) error
 	}
 
 	_ = s.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
-	if _, err := s.conn.Write([]byte("MCP-PREAUTH " + connector + " " + tool + " " + via + "\n")); err != nil {
+	if _, err := s.conn.Write([]byte(verb)); err != nil {
 		s.conn.Close()
-		return fmt.Errorf("%w: %w", ErrDoorDown, err)
+		return "", fmt.Errorf("%w: %w", ErrDoorDown, err)
 	}
 
 	ackTimeout := c.opts.AckTimeout
@@ -345,20 +406,14 @@ func (c *Client) PreAuth(ctx context.Context, connector, tool, via string) error
 
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
+		return "", ctx.Err()
 	case <-s.dead:
-		return ErrDoorDown
+		return "", ErrDoorDown
 	case <-t.C:
 		s.conn.Close()
-		return errors.New("custos: door ack timed out")
+		return "", errors.New("custos: door ack timed out")
 	case line := <-s.ack:
-		if line == "OK" || strings.HasPrefix(line, "OK ") {
-			return nil
-		}
-		if strings.HasPrefix(line, "ERR ") {
-			return mapMCPErr(strings.TrimPrefix(line, "ERR "))
-		}
-		return fmt.Errorf("custos: unexpected reply %q", truncate(line))
+		return line, nil
 	}
 }
 
