@@ -91,6 +91,16 @@ func (g MCPCallGuard) effectiveHold() time.Duration {
 	return mcpAskHoldDefault
 }
 
+// preAuthHit is a consumed turn-level pre-authorization (issue #357):
+// the via channel the human used plus the optional per-device
+// attribution recorded with it (CUSTOS-SPEC amendment v18; empty on a
+// tail-less bridge).
+type preAuthHit struct {
+	via         string
+	deviceID    string
+	displayName string
+}
+
 // verdictError is the closed refusal reason surfaced as ERR <reason>.
 type verdictError struct{ reason string }
 
@@ -98,19 +108,21 @@ func (v verdictError) Error() string { return v.reason }
 
 // gate evaluates the H2 checks before any tool byte moves. allow=false
 // carries the frozen reason for the ERR frame; every refusal is
-// audited with the worker-lane audit kinds (§8.1). On success, viaPreAuth
-// is non-empty iff a turn-level pre-authorization (issue #357) settled
-// the call instead of a fresh worker-lane ask — the caller must audit
-// the allow itself (gate never double-audits a success).
-func (g MCPCallGuard) gate(connector, tool string) (viaPreAuth string, err error) {
+// audited with the worker-lane audit kinds (§8.1). On success, preAuth
+// is non-zero (via != "") iff a turn-level pre-authorization (issue #357)
+// settled the call instead of a fresh worker-lane ask — the caller must
+// audit the allow itself (gate never double-audits a success). Its
+// deviceID/displayName carry the v18 attribution recorded with the
+// pre-authorization (empty on a tail-less bridge).
+func (g MCPCallGuard) gate(connector, tool string) (preAuth preAuthHit, err error) {
 	if g.Vault == nil {
 		// Harness path: no vault, nothing to enforce (mirrors the
 		// `v != nil &&` convention across the door verbs).
-		return "", nil
+		return preAuthHit{}, nil
 	}
 	if !g.Vault.IsUnlocked() {
 		g.auditDenied(connector, tool, "locked")
-		return "", verdictError{"locked"}
+		return preAuthHit{}, verdictError{"locked"}
 	}
 	verdict := VerdictAsk
 	if pe := g.Vault.Policy(); pe != nil {
@@ -125,26 +137,26 @@ func (g MCPCallGuard) gate(connector, tool string) (viaPreAuth string, err error
 	}
 	switch verdict {
 	case VerdictAuto:
-		return "", nil
+		return preAuthHit{}, nil
 	case VerdictDeny:
 		g.auditDenied(connector, tool, "verdict")
-		return "", verdictError{"denied"}
+		return preAuthHit{}, verdictError{"denied"}
 	default: // ask (also the fail-closed default for missing policy)
 		if g.PreAuth == nil && g.Vault != nil {
 			g.PreAuth = g.Vault.PreAuth()
 		}
-		if via, ok := g.PreAuth.Consume(connector, tool); ok {
+		if via, devID, dn, ok := g.PreAuth.ConsumeAttributed(connector, tool); ok {
 			// A turn-level approval already resolved this exact
 			// connector+tool moments ago (issue #357) — the human
 			// has already tapped once; do not ask again.
-			return via, nil
+			return preAuthHit{via: via, deviceID: devID, displayName: dn}, nil
 		}
 		if g.Hub == nil && g.Vault != nil {
 			g.Hub = g.Vault.ApprovalHub()
 		}
 		if g.Hub == nil {
 			g.auditDenied(connector, tool, "approval_required")
-			return "", verdictError{"approval_required"}
+			return preAuthHit{}, verdictError{"approval_required"}
 		}
 		hold := g.effectiveHold()
 		review := g.Review
@@ -166,7 +178,7 @@ func (g MCPCallGuard) gate(connector, tool string) (viaPreAuth string, err error
 		}
 		if !approved {
 			g.auditDenied(connector, tool, "approval")
-			return "", verdictError{"denied"}
+			return preAuthHit{}, verdictError{"denied"}
 		}
 		// §7 doctrine: policy flipped to deny while the card was held
 		// kills the flow before any upstream byte.
@@ -178,10 +190,10 @@ func (g MCPCallGuard) gate(connector, tool string) (viaPreAuth string, err error
 				Host:       connector,
 			}); v2 == VerdictDeny {
 				g.auditDenied(connector, tool, "policy_changed_during_hold")
-				return "", verdictError{"denied"}
+				return preAuthHit{}, verdictError{"denied"}
 			}
 		}
-		return "", nil
+		return preAuthHit{}, nil
 	}
 }
 
@@ -217,20 +229,26 @@ func (g MCPCallGuard) auditAllowed(connector, tool string) {
 // auditAllowedVia records a worker-lane allow settled by a pre-authorized
 // turn approval (issue #357) rather than a fresh worker-lane ask, carrying
 // the via channel the human actually used so the audit trail still shows
-// who said yes.
-func (g MCPCallGuard) auditAllowedVia(connector, tool, via string) {
+// who said yes. deviceID/displayName carry the optional v18 per-device
+// attribution (CUSTOS-SPEC amendment v18): displayName is client-asserted
+// free text and is scrubbed-then-capped server-side before it reaches the
+// line, exactly like the v15 verdict tail; empty values omit the fields
+// so tail-less lines stay byte-identical to pre-v18.
+func (g MCPCallGuard) auditAllowedVia(connector, tool, via, deviceID, displayName string) {
 	if g.Vault == nil || g.Vault.Audit() == nil {
 		return
 	}
 	_ = g.Vault.Audit().Append(AuditRecord{
-		Kind:    AuditKindWorkerCallAllowed,
-		Cred:    connector,
-		Actor:   g.Actor,
-		Via:     via,
-		Host:    connector,
-		Tool:    tool,
-		Verdict: "allow",
-		Reason:  "preauth",
+		Kind:        AuditKindWorkerCallAllowed,
+		Cred:        connector,
+		Actor:       g.Actor,
+		Via:         via,
+		Host:        connector,
+		Tool:        tool,
+		Verdict:     "allow",
+		Reason:      "preauth",
+		DeviceID:    deviceID,
+		DisplayName: sanitizeAuditFreeText(displayName, auditDisplayNameCap),
 	})
 }
 
@@ -412,14 +430,14 @@ func DispatchMCPCall(conn net.Conn, reg *RailRegistry, name, tool, argsJSON stri
 	// H2 gate: lock check + worker-lane policy + audit, before any
 	// execution (mirrors the worker lane; every socket caller
 	// inherits it through this dispatch).
-	if viaPreAuth, err := guard.gate(trimmedName, trimmedTool); err != nil {
+	if preAuth, err := guard.gate(trimmedName, trimmedTool); err != nil {
 		if writeFn != nil && conn != nil {
 			_ = conn.SetDeadline(time.Time{})
 		}
 		write("ERR " + oneLineReason(err.Error()) + "\n")
 		return true
-	} else if viaPreAuth != "" {
-		guard.auditAllowedVia(trimmedName, trimmedTool, viaPreAuth)
+	} else if preAuth.via != "" {
+		guard.auditAllowedVia(trimmedName, trimmedTool, preAuth.via, preAuth.deviceID, preAuth.displayName)
 	} else {
 		guard.auditAllowed(trimmedName, trimmedTool)
 	}

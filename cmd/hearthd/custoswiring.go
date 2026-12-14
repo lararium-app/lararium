@@ -132,10 +132,17 @@ func startCustosDoor(ctx context.Context, cfg CustosConfig, bridge *nuntius.Brid
 		// of twice for the same call. Best-effort — PreAuth's own error
 		// is swallowed by design (surface.runMCPPreAuthHook logs it);
 		// the worker-lane gate still asks normally if the bridge misses.
-		srv.SetMCPPreAuthHook(func(connector, tool, via string) {
+		// Amendment v18: the attributed variant also forwards the
+		// resolve's server-derived device identity (device_id from the
+		// token/device binding, display_name from the devices store) so
+		// custosd can stamp it on the worker-lane allow line.
+		srv.SetMCPPreAuthAttributedHook(func(connector, tool, via string, attr surface.CustosAttribution) {
 			preAuthCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
-			if err := client.PreAuth(preAuthCtx, connector, tool, via); err != nil {
+			if err := client.PreAuthAttributed(preAuthCtx, connector, tool, via, custosdoor.Attribution{
+				DeviceID:    attr.DeviceID,
+				DisplayName: attr.DisplayName,
+			}); err != nil {
 				log.Printf("WARN mcp preauth bridge %s/%s: %v", connector, tool, err)
 			}
 		})

@@ -397,8 +397,10 @@ func (s *Server) resolveCustosCard(id, verdict, via string, attr CustosAttributi
 
 	// Turn-approval fallback: ids the door registry never saw (web/MCP
 	// rail approvals). Settles the live turn via the hub, source custos.
-	// Attribution (attr) is intentionally ignored here: hub lines are
-	// turn-approval records, not custody ledger lines.
+	// Amendment v18: attribution (attr) rides the hub resolve — it names
+	// the approving device on the journal's USER-* line and on the
+	// MCP-PREAUTH bridge to the worker lane. Hub lines stay journal
+	// records, not custody ledger lines.
 	if hub := s.approvalsViaRegistry(); hub != nil {
 		// Issue #132: capture the tool name BEFORE settling so the
 		// mint sees the card's own tool even if terminal entries are
@@ -408,7 +410,7 @@ func (s *Server) resolveCustosCard(id, verdict, via string, attr CustosAttributi
 			toolName, _ = hub.NameOf(id)
 		}
 		allow := verdict != "deny"
-		switch hub.ResolveFromVia("", id, allow, "custos", via) {
+		switch hub.ResolveFromViaAttributed("", id, allow, "custos", via, attr) {
 		case http.StatusOK:
 			if verdict == "always" {
 				s.mintTurnAlwaysRule(id, toolName)
@@ -478,6 +480,20 @@ func (s *Server) SetMCPPreAuthHook(f func(connector, tool, via string)) {
 	s.custosMu.RUnlock()
 	if ap != nil {
 		ap.SetMCPPreAuthHook(f)
+	}
+}
+
+// SetMCPPreAuthAttributedHook registers the attribution-aware variant of
+// SetMCPPreAuthHook (CUSTOS-SPEC amendment v18): the hook also receives
+// the server-derived device attribution of the resolve that settled the
+// turn card. When both hooks are registered the attributed hook wins;
+// wiring only the plain hook keeps pre-v18 behavior.
+func (s *Server) SetMCPPreAuthAttributedHook(f func(connector, tool, via string, attr CustosAttribution)) {
+	s.custosMu.RLock()
+	ap := s.approvals
+	s.custosMu.RUnlock()
+	if ap != nil {
+		ap.SetMCPPreAuthAttributedHook(f)
 	}
 }
 

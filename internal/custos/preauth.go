@@ -14,6 +14,13 @@ const preAuthTTL = 15 * time.Second
 type preAuthEntry struct {
 	via       string
 	expiresAt time.Time
+	// deviceID and displayName carry the optional per-device attribution
+	// recorded with the turn-level approval (CUSTOS-SPEC amendment v18) so
+	// the eventual worker-lane allow line can name the approving device.
+	// displayName is client-asserted free text: sanitize before writing to
+	// any log or ledger line.
+	deviceID    string
+	displayName string
 }
 
 // PreAuthStore lets a turn-level approval (hearthd's surface.ApprovalHub,
@@ -52,16 +59,28 @@ func preAuthKey(connector, tool string) string {
 
 // Put records a pre-authorization for the next MCP-CALL matching
 // connector+tool, valid for preAuthTTL. Overwrites any existing entry
-// for the same key (the newer resolution wins).
+// for the same key (the newer resolution wins). Kept as the tail-less
+// entry point (pre-v18 wire parity): it stores empty attribution.
 func (s *PreAuthStore) Put(connector, tool, via string) {
+	s.PutAttributed(connector, tool, via, "", "")
+}
+
+// PutAttributed records a pre-authorization carrying the optional v18
+// per-device attribution (deviceID is a daemon-derived slug; displayName
+// is client-asserted free text and must be sanitized before it reaches
+// any log or ledger line). Empty values store as unattributed, making
+// the tail-less MCP-PREAUTH byte-identical in effect to pre-v18.
+func (s *PreAuthStore) PutAttributed(connector, tool, via, deviceID, displayName string) {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.entries[preAuthKey(connector, tool)] = preAuthEntry{
-		via:       via,
-		expiresAt: time.Now().Add(preAuthTTL),
+		via:         via,
+		deviceID:    deviceID,
+		displayName: displayName,
+		expiresAt:   time.Now().Add(preAuthTTL),
 	}
 }
 
@@ -70,19 +89,27 @@ func (s *PreAuthStore) Put(connector, tool, via string) {
 // every one of those cases means the caller must fall through to the
 // normal ask gate, never auto-allow silently.
 func (s *PreAuthStore) Consume(connector, tool string) (via string, ok bool) {
+	via, _, _, ok = s.ConsumeAttributed(connector, tool)
+	return via, ok
+}
+
+// ConsumeAttributed is Consume plus the v18 attribution: deviceID and
+// displayName carry whatever PutAttributed recorded (empty on a plain
+// Put, and on every not-found / expired / nil-store refusal).
+func (s *PreAuthStore) ConsumeAttributed(connector, tool string) (via, deviceID, displayName string, ok bool) {
 	if s == nil {
-		return "", false
+		return "", "", "", false
 	}
 	key := preAuthKey(connector, tool)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	entry, found := s.entries[key]
 	if !found {
-		return "", false
+		return "", "", "", false
 	}
 	delete(s.entries, key) // single-use regardless of outcome
 	if time.Now().After(entry.expiresAt) {
-		return "", false
+		return "", "", "", false
 	}
-	return entry.via, true
+	return entry.via, entry.deviceID, entry.displayName, true
 }

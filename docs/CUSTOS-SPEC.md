@@ -164,6 +164,47 @@ ledger-verdict path are untouched; callers without turn scope behave
 exactly as pre-v17. Implemented `surface.ApprovalHub.RegisterTurn`.
 Everything else: unchanged.
 
+**Amendment v18 (2026-12-13, #365 device attribution on the
+approval-to-worker-lane PreAuth bridge).** Adds an optional, closed,
+fixed-order attribution tail to `MCP-PREAUTH` (the issue #357 fan-out
+door bridge verb of the §6.4b channel), mirroring the v15 verdict-tail
+machinery:
+
+    MCP-PREAUTH <connector> <tool> <via> [dev <slug> [dn <b64>]]
+        -> OK | ERR bad_request
+
+Keys are parsed strictly pairwise in fixed order (`dev`, then `dn`);
+`dev`/`dn` are legal only when `via == device` (`dn` only after `dev`);
+any unknown key, missing value, duplicate or reordered key, invalid
+`<slug>` (the v15 `^[a-z0-9][a-z0-9_-]{0,31}$`), invalid/padded
+unpadded-base64url, or encoded value exceeding 512 bytes is rejected
+with `ERR bad_request` — the same gate v15 added to the verdict verbs,
+and deliberately not `bad_source` (the `via` token itself is not what a
+tail refusal is about). There is no `ua` key: the bridge carries no user
+agent. Tail-less commands parse exactly as pre-v18 (back-compat; the
+tail is the only new gate). A consumed pre-authorization stamps its
+`device_id`/`display_name` onto the eventual `worker_call_allowed` line
+(reason `preauth`, §8.1) using the additive `omitempty` fields of §8.1:
+unattributed lines stay byte-identical to pre-v18 lines, so existing
+chains verify unchanged. `device_id` is **server-derived** — hearthd
+stamps it only from the token/device binding of the resolve that settled
+the turn card, never from request text; `display_name` is an
+**asserted label** from the daemon's own devices record, sanitized
+server-side with the v15 scrub-then-cap helper (64-rune cap) at ledger
+write. Empty stays empty: no fingerprint, no placeholder. Hearthd's
+approval journal mirrors the attribution: a settled turn card whose
+verdict carried one appends ` device_id=<slug> display_name=%q` to its
+`USER-APPROVED`/`USER-DENIED` line only — `AUTO-*` lines are unchanged.
+Hub journal lines remain journal, never custody ledger.
+**Deployment note:** upgrade `custosd` before `hearthd`; a tailed
+`MCP-PREAUTH` reaching a pre-v18 `custosd` answers `ERR bad_request`
+without recording anything, and the v18 door client retries ONCE
+tail-less so the bridge still lands and only attribution is lost — a
+lost bridge degrades to the pre-#357 double-ask, never to a skipped
+approval. The frozen `via` enum and the §6 `source`/`actor` vocabularies
+are not restated and not widened by this amendment. Everything else:
+unchanged.
+
 Specifies `custosd`, the credential daemon that sits between the agent
 and every secret: an encrypted vault, surrogate tokens instead of real
 credentials, a per-request policy engine sharing the existing approval

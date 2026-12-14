@@ -105,6 +105,7 @@ type ApprovalHub struct {
 	obsSeq                   int64
 	connectorTrustHook       func(toolName string) error
 	mcpPreAuthHook           func(connector, tool, via string)
+	mcpPreAuthAttributedHook func(connector, tool, via string, attr CustosAttribution)
 	registerCustosNamedCalls int
 	repeatCalls              map[string]*approval // #348: (session,turn,tool,args) → card
 }
@@ -138,6 +139,20 @@ func (h *ApprovalHub) SetMCPPreAuthHook(hook func(connector, tool, via string)) 
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.mcpPreAuthHook = hook
+}
+
+// SetMCPPreAuthAttributedHook registers the attribution-aware variant of
+// SetMCPPreAuthHook (CUSTOS-SPEC amendment v18): the hook additionally
+// receives the server-derived device attribution of the resolve that
+// settled the turn card (empty attr when the verdict carried none). When
+// both hooks are registered the attributed hook wins; a hub wired only
+// with the plain hook behaves exactly as pre-v18, so existing hooks and
+// test doubles remain compatible (same optional-extension posture as
+// CustosRegistryAttributed over CustosRegistryVia).
+func (h *ApprovalHub) SetMCPPreAuthAttributedHook(hook func(connector, tool, via string, attr CustosAttribution)) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.mcpPreAuthAttributedHook = hook
 }
 
 // mcpConnectorTool parses the "mcp__<connector>__<tool>" tool-name
@@ -646,7 +661,13 @@ func (h *ApprovalHub) fanTerminal(id, sessionID, state, reason, source string) {
 // (source "hub"/"timer"/"shutdown": disconnected, timed out, repeat
 // policy, or hub teardown) — previously indistinguishable without reading
 // the per-session events.jsonl, since neither path logged anything.
-func logResolution(id, sessionID, state, reason, source, via string) {
+//
+// When the resolve carried server-derived device attribution
+// (CUSTOS-SPEC amendment v18) the human lines gain a
+// ` device_id=%s display_name=%q` suffix; AUTO-* lines (no human tap)
+// never do. Display text is logSanitize'd like every other field here —
+// display_name is an asserted label, never trusted raw into the log.
+func logResolution(id, sessionID, state, reason, source, via string, attr CustosAttribution) {
 	id, sessionID, reason = logSanitize(id), logSanitize(sessionID), logSanitize(reason)
 	switch source {
 	case "hub", "timer", "shutdown":
@@ -657,13 +678,26 @@ func logResolution(id, sessionID, state, reason, source, via string) {
 		if viaLabel == "" {
 			viaLabel = "unknown"
 		}
+		if attr.DeviceID != "" {
+			// #nosec G706 -- id/sessionID/viaLabel and both attribution fields are logSanitize'd here.
+			stdlog.Printf("approval %s (session %s): USER-%s via=%s device_id=%s display_name=%q",
+				id, sessionID, strings.ToUpper(state), viaLabel,
+				logSanitize(attr.DeviceID), logSanitize(attr.DisplayName))
+			return
+		}
 		// #nosec G706 -- id/sessionID/viaLabel are logSanitize'd above.
 		stdlog.Printf("approval %s (session %s): USER-%s via=%s", id, sessionID, strings.ToUpper(state), viaLabel)
 	}
 }
 
 func (h *ApprovalHub) fanTerminalVia(id, sessionID, state, reason, source, via string) {
-	logResolution(id, sessionID, state, reason, source, via)
+	h.fanTerminalViaAttributed(id, sessionID, state, reason, source, via, CustosAttribution{})
+}
+
+// fanTerminalViaAttributed is fanTerminalVia carrying the resolve's
+// optional v18 device attribution into the journal line.
+func (h *ApprovalHub) fanTerminalViaAttributed(id, sessionID, state, reason, source, via string, attr CustosAttribution) {
+	logResolution(id, sessionID, state, reason, source, via, attr)
 	h.mu.Lock()
 	f := h.fanout
 	ap, ok := h.findLocked(id)
@@ -754,6 +788,18 @@ func runMCPPreAuthHook(hook func(connector, tool, via string), connector, tool, 
 		}
 	}()
 	hook(connector, tool, via)
+}
+
+// runMCPPreAuthAttributedHook is the v18 attribution-aware variant of
+// runMCPPreAuthHook, with the same panic-recovery and best-effort
+// contract (a failed bridge only means the worker-lane asks again).
+func runMCPPreAuthAttributedHook(hook func(connector, tool, via string, attr CustosAttribution), connector, tool, via string, attr CustosAttribution) {
+	defer func() {
+		if r := recover(); r != nil {
+			stdlog.Printf("surface: mcp preauth hook for %s/%s panicked: %s", logSanitize(connector), logSanitize(tool), logSanitize(fmt.Sprint(r)))
+		}
+	}()
+	hook(connector, tool, via, attr)
 }
 
 func (h *ApprovalHub) resolveTimeout(id string) {
@@ -874,6 +920,15 @@ func (h *ApprovalHub) ResolveFromVia(sessionID, id string, allow bool, source, v
 	return code
 }
 
+// ResolveFromViaAttributed is ResolveFromVia carrying the caller's
+// server-derived per-device attribution (CUSTOS-SPEC amendment v18) into
+// the journal line and, when the card is an MCP turn approval, into the
+// preauth bridge hook. A zero attr is byte-identical to ResolveFromVia.
+func (h *ApprovalHub) ResolveFromViaAttributed(sessionID, id string, allow bool, source, via string, attr CustosAttribution) int {
+	code, _ := h.ResolveScopeViaAttributed(sessionID, id, allow, source, via, "", attr)
+	return code
+}
+
 // ResolveScope settles a pending approval with explicit scope attribution (issue #142).
 func (h *ApprovalHub) ResolveScope(sessionID, id string, allow bool, source, scope string) (int, error) {
 	return h.ResolveScopeVia(sessionID, id, allow, source, "", scope)
@@ -884,6 +939,17 @@ func (h *ApprovalHub) ResolveScope(sessionID, id string, allow bool, source, sco
 // atomically from the caller's point of view: if rule minting fails, the resolve
 // does not silently succeed and the approval remains pending (issue #142).
 func (h *ApprovalHub) ResolveScopeVia(sessionID, id string, allow bool, source, via, scope string) (int, error) {
+	return h.ResolveScopeViaAttributed(sessionID, id, allow, source, via, scope, CustosAttribution{})
+}
+
+// ResolveScopeViaAttributed is ResolveScopeVia plus the server-derived
+// per-device attribution of the caller who settled the card (CUSTOS-SPEC
+// amendment v18). A zero attr is today's exact behavior: the plain
+// MCP-preauth hook (when wired) and unchanged journal lines. A non-empty
+// attr rides the attributed preauth hook (when wired) and appends
+// device_id/display_name to the USER-* journal line; AUTO-* settlement
+// paths never see one because no human verdict carries them.
+func (h *ApprovalHub) ResolveScopeViaAttributed(sessionID, id string, allow bool, source, via, scope string, attr CustosAttribution) (int, error) {
 	if !allow && scope != "" {
 		return 400, errors.New("cannot combine scope with deny")
 	}
@@ -919,6 +985,7 @@ func (h *ApprovalHub) ResolveScopeVia(sessionID, id string, allow bool, source, 
 	mcpConnector, mcpTool, isMCPTool := mcpConnectorTool(toolName)
 	isTurnCard := ap.cred == "" && ap.cell == ""
 	preAuthHook := h.mcpPreAuthHook
+	preAuthAttrHook := h.mcpPreAuthAttributedHook
 
 	state, reason := "denied", "denied"
 	if allow {
@@ -977,11 +1044,11 @@ func (h *ApprovalHub) ResolveScopeVia(sessionID, id string, allow bool, source, 
 		ap.settledAt = h.nowLocked()
 		ap.deliver(true)
 		h.mu.Unlock()
-		h.fanTerminalVia(id, sessionID, state, reason, source, via)
+		h.fanTerminalViaAttributed(id, sessionID, state, reason, source, via, attr)
 		return 200, nil
 	}
 
-	if allow && isMCPTool && isTurnCard && preAuthHook != nil {
+	if allow && isMCPTool && isTurnCard && (preAuthHook != nil || preAuthAttrHook != nil) {
 		// Claim (not deliver) before unlocking so a competing resolve
 		// during the bridge call sees non-pending and 410s, mirroring
 		// the connector-trust-mint claim above — the bridge call must
@@ -991,12 +1058,19 @@ func (h *ApprovalHub) ResolveScopeVia(sessionID, id string, allow bool, source, 
 		}
 		ap.via = via
 		h.mu.Unlock()
-		runMCPPreAuthHook(preAuthHook, mcpConnector, mcpTool, via)
+		if preAuthAttrHook != nil {
+			// v18: the attributed hook wins when wired; it receives the
+			// resolve's device attribution (empty when the verdict
+			// carried none, which sends the exact tail-less bridge).
+			runMCPPreAuthAttributedHook(preAuthAttrHook, mcpConnector, mcpTool, via, attr)
+		} else {
+			runMCPPreAuthHook(preAuthHook, mcpConnector, mcpTool, via)
+		}
 		h.mu.Lock()
 		ap.settledAt = h.nowLocked()
 		ap.deliver(allow)
 		h.mu.Unlock()
-		h.fanTerminalVia(id, sessionID, state, reason, source, via)
+		h.fanTerminalViaAttributed(id, sessionID, state, reason, source, via, attr)
 		return 200, nil
 	}
 
@@ -1009,7 +1083,7 @@ func (h *ApprovalHub) ResolveScopeVia(sessionID, id string, allow bool, source, 
 	if fastiHook != nil {
 		fastiHook(id, allow, false, source, via)
 	}
-	h.fanTerminalVia(id, sessionID, state, reason, source, via)
+	h.fanTerminalViaAttributed(id, sessionID, state, reason, source, via, attr)
 	return 200, nil
 }
 
