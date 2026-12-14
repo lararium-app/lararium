@@ -291,7 +291,7 @@ type testDeviceEnv struct {
 	tok    string
 	door   *fakeDeviceDoor
 	hub    *ApprovalHub
-	logBuf *bytes.Buffer
+	logBuf *lockedBuf
 }
 
 func setupDeviceEnv(t *testing.T, withDoor bool) *testDeviceEnv {
@@ -332,7 +332,7 @@ func setupDeviceEnv(t *testing.T, withDoor bool) *testDeviceEnv {
 		tok:    tok,
 		door:   door,
 		hub:    hub,
-		logBuf: &buf.Buffer,
+		logBuf: buf,
 	}
 }
 
