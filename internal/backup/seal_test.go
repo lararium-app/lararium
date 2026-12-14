@@ -70,6 +70,7 @@ func TestSeal_IsSealed_NoByteLoss(t *testing.T) {
 }
 
 func TestSeal_RoundTrip_X25519(t *testing.T) {
+	//nolint:staticcheck // SA1019: exercises the legacy X25519 seal format that must keep working
 	id, err := age.GenerateX25519Identity()
 	if err != nil {
 		t.Fatalf("generate identity: %v", err)
@@ -112,6 +113,7 @@ func TestSeal_RoundTrip_X25519(t *testing.T) {
 	}
 
 	// Unseal with wrong identity -> refusal
+	//nolint:staticcheck // SA1019: legacy X25519 format coverage retained deliberately
 	wrongId, err := age.GenerateX25519Identity()
 	if err != nil {
 		t.Fatalf("generate wrong identity: %v", err)
@@ -169,6 +171,7 @@ func TestSeal_RoundTrip_Scrypt(t *testing.T) {
 }
 
 func TestSeal_ParseRecipient(t *testing.T) {
+	//nolint:staticcheck // SA1019: legacy X25519 format coverage retained deliberately
 	id, err := age.GenerateX25519Identity()
 	if err != nil {
 		t.Fatal(err)
@@ -199,6 +202,7 @@ func TestSeal_ParseRecipient(t *testing.T) {
 }
 
 func TestSeal_LoadIdentityFile_Permissions(t *testing.T) {
+	//nolint:staticcheck // SA1019: legacy X25519 format coverage retained deliberately
 	id, err := age.GenerateX25519Identity()
 	if err != nil {
 		t.Fatal(err)
