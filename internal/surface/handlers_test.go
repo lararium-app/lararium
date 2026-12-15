@@ -91,7 +91,7 @@ func (f *fakeHub) Cancel(id string) bool {
 // cancels only a matching turn. The fake keys cancellation by session
 // only, so it treats any non-empty turnID as "no match" unless the test
 // seeds turnIDs[id].
-func (f *fakeHub) CancelTurn(id, turnID string) bool {
+func (f *fakeHub) CancelTurn(id, turnID string, _ CancelOrigin) bool {
 	if turnID != "" && f.turnIDs[id] != turnID {
 		return false
 	}

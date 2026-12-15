@@ -244,7 +244,7 @@ func TestMarkCancelledForStampsWithoutWake(t *testing.T) {
 	ap.SetFanout(fan)
 
 	id, decision := ap.RegisterOn("s1", "echo", "args", true, func(string) {})
-	ap.MarkCancelledFor("s1", "web")
+	ap.MarkCancelledFor("s1", "web", CancelOrigin{})
 	select {
 	case got := <-decision:
 		t.Fatalf("stamped approval must not release the waiter (got %v)", got)

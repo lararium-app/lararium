@@ -52,8 +52,10 @@ type TurnHub interface {
 	InFlight(sessionID string) bool
 	// CancelTurn cancels the running turn; a non-empty turnID (learned
 	// from turn_start) cancels only the turn bearing that id, an empty
-	// one keeps the legacy session-scoped behaviour (#345).
-	CancelTurn(sessionID, turnID string) bool
+	// one keeps the legacy session-scoped behaviour (#345). origin names
+	// the channel the stop arrived on so the approvals journal attributes
+	// it (#370).
+	CancelTurn(sessionID, turnID string, origin CancelOrigin) bool
 	// Cancel is the legacy session-scoped form of CancelTurn.
 	Cancel(sessionID string) bool
 	// Shutdown resolves every pending approval denied:shutdown and
@@ -546,7 +548,17 @@ func (s *Server) cancelHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if s.Hub.CancelTurn(id, body.TurnID) {
+	// #370: attribute the stop to the channel its credential proves —
+	// the same server-derived derivation the custody resolve uses. A
+	// device-bound credential also carries the enrolled device_id and the
+	// observed User-Agent into the approvals journal; nothing here reads
+	// anything the body sends.
+	origin := CancelOrigin{Via: viaForKind(callerKindFrom(r.Context()))}
+	if origin.Via == viaDevice {
+		origin.Attr = s.resolveAttribution(callerDeviceIDFrom(r.Context()), r.Header.Get("User-Agent"))
+	}
+
+	if s.Hub.CancelTurn(id, body.TurnID, origin) {
 		writeJSONBody(w, http.StatusOK, `{"cancelled":true}`)
 		return
 	}

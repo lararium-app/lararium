@@ -134,8 +134,13 @@ func nuntiusWire(hub *surface.Hub, ap *surface.ApprovalHub, defaultModel string)
 		},
 		SessionOf:        ap.SessionOf,
 		PendingApprovals: ap.PendingCount,
-		CancelTurn:       hub.Cancel,
-		InFlight:         hub.InFlight,
+		CancelTurn: func(sessionID string) bool {
+			// #370: name the Telegram channel on the journal line for
+			// /cancel stops; the bridge carries no device identity, so
+			// the origin stays attr-free.
+			return hub.CancelTurn(sessionID, "", surface.CancelOrigin{Via: "telegram"})
+		},
+		InFlight: hub.InFlight,
 		ModelRef: func() string {
 			return defaultModel
 		},

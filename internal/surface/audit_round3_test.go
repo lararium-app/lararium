@@ -245,7 +245,9 @@ func TestSettledAtStampedOnTerminalPaths(t *testing.T) {
 		{"shutdown", false, func(_ *loop.FakeClock, ap *ApprovalHub, _ string) { ap.Shutdown() }},
 		{"disconnect", false, func(_ *loop.FakeClock, ap *ApprovalHub, _ string) { ap.DisconnectFor("s1") }},
 		{"undeliverable", true, func(_ *loop.FakeClock, ap *ApprovalHub, id string) { ap.MarkUndeliverable(id) }},
-		{"cancelled_for", false, func(_ *loop.FakeClock, ap *ApprovalHub, _ string) { ap.MarkCancelledFor("s1", "hub") }},
+		{"cancelled_for", false, func(_ *loop.FakeClock, ap *ApprovalHub, _ string) {
+			ap.MarkCancelledFor("s1", "hub", CancelOrigin{})
+		}},
 		{"deny_all_for", false, func(_ *loop.FakeClock, ap *ApprovalHub, _ string) { ap.DenyAllFor("s1", "cancelled") }},
 	}
 	for _, p := range paths {
