@@ -17,6 +17,22 @@ type ServeConfig struct {
 	ApprovalTimeout   time.Duration `yaml:"approval_timeout"`
 	TurnTimeout       time.Duration `yaml:"turn_timeout"`
 	DeviceAutoApprove bool          `yaml:"device_auto_approve,omitempty"`
+
+	// approvalTimeoutExplicit records that serve.approval_timeout was set
+	// in the config before Normalize filled the default; normalized marks a
+	// config whose spec defaults are already applied, so re-normalizing a
+	// filled copy never re-derives (and never forges) the explicit mark.
+	// Both travel with value copies inside the package.
+	approvalTimeoutExplicit bool
+	normalized              bool
+}
+
+// ApprovalTimeoutExplicit reports whether serve.approval_timeout carried
+// a configured value (CUSTOS-SPEC amendment v19: it distinguishes the
+// config tier from the default tier for /v1/settings/approvals). Only a
+// normalized or yaml-loaded config carries an honest answer.
+func (c *ServeConfig) ApprovalTimeoutExplicit() bool {
+	return c.approvalTimeoutExplicit
 }
 
 // Normalize fills spec defaults (port 7717, approval 5m, turn 10m) and
@@ -26,11 +42,16 @@ func (c *ServeConfig) Normalize() error {
 	if c.Listen == "" {
 		c.Listen = "127.0.0.1:7717"
 	}
-	if c.ApprovalTimeout == 0 {
-		c.ApprovalTimeout = 5 * time.Minute
-	}
-	if c.TurnTimeout == 0 {
-		c.TurnTimeout = 10 * time.Minute
+	if !c.normalized {
+		if c.ApprovalTimeout == 0 {
+			c.ApprovalTimeout = 5 * time.Minute
+		} else {
+			c.approvalTimeoutExplicit = true
+		}
+		if c.TurnTimeout == 0 {
+			c.TurnTimeout = 10 * time.Minute
+		}
+		c.normalized = true
 	}
 
 	host, _, err := net.SplitHostPort(c.Listen)

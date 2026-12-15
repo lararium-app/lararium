@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log"
@@ -128,26 +129,31 @@ func waitInboxDrained(t *testing.T, dir string, timeout time.Duration) {
 	}
 }
 
-// blockingSleepProvider simulates a slow LLM completion that times out.
-type blockingSleepProvider struct {
+// failingSleepProvider streams the same opening delta, then fails the
+// turn after a short delay. Under CUSTOS-SPEC amendment v19 the engine
+// ceiling is max(turn_timeout, approval window + 5 min slack) and can no
+// longer fall below the slack floor, so TestV17AbortRendering triggers
+// its abort with a provider failure instead of a sub-window turn_timeout
+// (the frozen "— aborted: " rendering contract itself is unchanged).
+type failingSleepProvider struct {
 	delay time.Duration
 }
 
-func (p *blockingSleepProvider) Name() string { return "slow" }
-func (p *blockingSleepProvider) Capabilities(_ context.Context) (router.Caps, error) {
+func (p *failingSleepProvider) Name() string { return "slow" }
+func (p *failingSleepProvider) Capabilities(_ context.Context) (router.Caps, error) {
 	return router.Caps{SupportsTools: true, ContextLength: 100000, Source: "fake"}, nil
 }
 
-func (p *blockingSleepProvider) Complete(ctx context.Context, _ []router.Message, _ router.Options) (*router.Completion, error) {
+func (p *failingSleepProvider) Complete(ctx context.Context, _ []router.Message, _ router.Options) (*router.Completion, error) {
 	select {
 	case <-time.After(p.delay):
-		return &router.Completion{Text: "completed after sleep", Model: "slow"}, nil
+		return nil, errors.New("slow provider failure")
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
 }
 
-func (p *blockingSleepProvider) StreamComplete(ctx context.Context, msgs []router.Message, opts router.Options, _ string, onDelta router.StreamHandler) (*router.Completion, error) {
+func (p *failingSleepProvider) StreamComplete(ctx context.Context, msgs []router.Message, opts router.Options, _ string, onDelta router.StreamHandler) (*router.Completion, error) {
 	_ = onDelta("starting slow turn...")
 	return p.Complete(ctx, msgs, opts)
 }
@@ -572,8 +578,12 @@ func TestV11InboxCrashMatrix(t *testing.T) {
 
 		seedPairedOwner(t, home, ownerID, chatID)
 
-		// Turn timeout set short (50ms), slow provider takes 500ms
-		slowProvider := &blockingSleepProvider{delay: 500 * time.Millisecond}
+		// Slow provider takes 500ms, then fails the turn. (Amendment v19:
+		// a 50ms turn_timeout can no longer cut the engine below the
+		// approval window + slack floor; the abort trigger is the provider
+		// failure. The tombstone/no-replay contract asserted below is
+		// unchanged.)
+		slowProvider := &failingSleepProvider{delay: 500 * time.Millisecond}
 		hub1, ap1 := setupHubOnHome(t, home, slowProvider, nil, 50*time.Millisecond)
 
 		source1 := surface.NewPenatusSource(home, hub1)
@@ -1432,8 +1442,11 @@ func TestV17AbortRendering(t *testing.T) {
 
 	seedPairedOwner(t, home, ownerID, chatID)
 
-	// Slow provider takes 500ms, turn_timeout is short (50ms)
-	slowProvider := &blockingSleepProvider{delay: 500 * time.Millisecond}
+	// Slow provider takes 500ms, then fails the turn. (Amendment v19:
+	// turn_timeout 50ms can no longer cut the engine below the approval
+	// window + slack floor, so the abort trigger is the provider failure;
+	// the frozen abort-rendering contract asserted below is unchanged.)
+	slowProvider := &failingSleepProvider{delay: 500 * time.Millisecond}
 	hub, ap := setupHubOnHome(t, home, slowProvider, nil, 50*time.Millisecond)
 
 	source := surface.NewPenatusSource(home, hub)

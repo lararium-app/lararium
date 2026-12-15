@@ -41,6 +41,15 @@ var ErrSessionGone = errors.New("session gone")
 // a runaway loop burn tokens forever).
 const runawayCapBytes = 4 << 20
 
+// defaultTurnTimeout is the floor engine ceiling when serve.turn_timeout
+// is unset; approvalTurnSlack is the room kept on top of the approval
+// window so the turn containing an approval wait still runs its tail
+// after the card settles (CUSTOS-SPEC amendment v19).
+const (
+	defaultTurnTimeout = 5 * time.Minute
+	approvalTurnSlack  = 5 * time.Minute
+)
+
 // turn is a running engine loop for one session. Only the cancel func is
 // stored: the contexts themselves live in the handler's scope.
 type turn struct {
@@ -193,6 +202,25 @@ func NewHub(cfg ServeConfig, hearthHome string, maxTokens int, compactionTrigger
 		ap:                   ap,
 		running:              make(map[string]*turn),
 	}
+}
+
+// engineTimeout is the effective engine deadline for one turn
+// (CUSTOS-SPEC amendment v19): max(serve.turn_timeout, current approval
+// window + 5 min slack). A turn may park on a human approval card for the
+// whole window, so the ceiling that bounds the wait must follow the
+// window; serve.turn_timeout still wins when it is larger. This is the
+// single source for all three turn entry points.
+func (h *Hub) engineTimeout() time.Duration {
+	timeout := h.cfg.TurnTimeout
+	if timeout <= 0 {
+		timeout = defaultTurnTimeout
+	}
+	if h.ap != nil {
+		if ceiling := h.ap.ApprovalTimeout() + approvalTurnSlack; ceiling > timeout {
+			timeout = ceiling
+		}
+	}
+	return timeout
 }
 
 // SetToolSource installs a dynamic tool provider merged over the static
@@ -597,9 +625,10 @@ func (h *Hub) HandleMessageGated(w http.ResponseWriter, r *http.Request, session
 	// Atomic gate: check-and-install before writing any response.
 	// Two contexts (spec §5 disconnect policy): the ENGINE survives
 	// client disconnect — the model call completes and persists (P3),
-	// bounded only by turn_timeout, so it deliberately does NOT inherit
-	// r.Context(). The WRITER/approvals side dies with the request.
-	engineCtx, cancelEngine := context.WithTimeout(context.Background(), h.cfg.TurnTimeout)
+	// bounded only by the effective engine ceiling (amendment v19: at
+	// least the approval window + slack), so it deliberately does NOT
+	// inherit r.Context(). The WRITER/approvals side dies with the request.
+	engineCtx, cancelEngine := context.WithTimeout(context.Background(), h.engineTimeout())
 	reqCtx, cancelReq := context.WithCancel(r.Context())
 	t := &turn{id: newTurnID(), cancel: func() { cancelReq(); cancelEngine() }}
 	switch err := h.acquire(sessionID, t, exists); {
@@ -652,8 +681,8 @@ func (h *Hub) HandleMessageGated(w http.ResponseWriter, r *http.Request, session
 // channel names the src channel for msg events and audit fallback
 // ("telegram"). The running-map gate is shared with web turns: a
 // session already in flight returns ErrTurnInFlight. ctx bounds the
-// engine like turn_timeout does for web (use min of ctx and
-// h.cfg.TurnTimeout).
+// engine like the effective engine ceiling does for web (use min of ctx
+// and h.engineTimeout()).
 func (h *Hub) RunHeadlessTurn(ctx context.Context, sessionID, text, channel string, updateID int64, onDelta func(string)) error {
 	// Sink guard: the session id becomes a directory under <home>/sessions.
 	// The scheduler's create paths validate it, but a row already on disk
@@ -662,11 +691,7 @@ func (h *Hub) RunHeadlessTurn(ctx context.Context, sessionID, text, channel stri
 	if !penatus.ValidSessionDirName(sessionID) {
 		return ErrInvalidSessionID
 	}
-	timeout := h.cfg.TurnTimeout
-	if timeout <= 0 {
-		timeout = 5 * time.Minute
-	}
-	engineCtx, cancelEngine := context.WithTimeout(ctx, timeout)
+	engineCtx, cancelEngine := context.WithTimeout(ctx, h.engineTimeout())
 	defer cancelEngine()
 
 	reqCtx := engineCtx
@@ -690,7 +715,8 @@ func (h *Hub) RunHeadlessTurn(ctx context.Context, sessionID, text, channel stri
 // StartRPCTurn validates and starts an asynchronous turn initiated by sessions.send over WebSocket RPC (RPC-SPEC §4, §7.2).
 // connCtx is the long-lived connection context of the originating RPCConn (Translation note #1):
 // if the WebSocket connection closes mid-turn, pending approvals are denied immediately via DisconnectFor,
-// whereas the turn engine itself persists bounded only by turn_timeout.
+// whereas the turn engine itself persists bounded only by the effective
+// engine ceiling (h.engineTimeout()).
 func (h *Hub) StartRPCTurn(connCtx context.Context, sessionID, text string, onEvent func(event, data string)) error {
 	return h.StartRPCTurnGated(connCtx, sessionID, text, onEvent, nil)
 }
@@ -699,11 +725,7 @@ func (h *Hub) StartRPCTurn(connCtx context.Context, sessionID, text string, onEv
 // HandleMessageGated; a session it reports gone returns ErrSessionGone and
 // starts nothing.
 func (h *Hub) StartRPCTurnGated(connCtx context.Context, sessionID, text string, onEvent func(event, data string), exists func() bool) error {
-	timeout := h.cfg.TurnTimeout
-	if timeout <= 0 {
-		timeout = 5 * time.Minute
-	}
-	engineCtx, cancelEngine := context.WithTimeout(context.Background(), timeout)
+	engineCtx, cancelEngine := context.WithTimeout(context.Background(), h.engineTimeout())
 	reqCtx, cancelReq := context.WithCancel(connCtx)
 	t := &turn{id: newTurnID(), cancel: func() { cancelReq(); cancelEngine() }}
 
