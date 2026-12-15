@@ -188,7 +188,7 @@ type vt1Hub struct{}
 
 func (vt1Hub) InFlight(string) bool { return false }
 func (vt1Hub) Cancel(string) bool   { return false }
-func (vt1Hub) CancelTurn(string, string) bool {
+func (vt1Hub) CancelTurn(string, string, surface.CancelOrigin) bool {
 	return false
 }
 func (vt1Hub) Shutdown() {}

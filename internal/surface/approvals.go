@@ -674,26 +674,50 @@ func (h *ApprovalHub) fanTerminal(id, sessionID, state, reason, source string) {
 	h.fanTerminalVia(id, sessionID, state, reason, source, "")
 }
 
+// userVerdictSources are the channels whose settles can carry a human
+// approve/deny decision: "custos" (POST /v1/custos/cards/{id}/resolve and
+// the matching RPC, plus the signin resolve rail), "web" (POST
+// /v1/sessions/{id}/approvals/{aid} and the sessions.approval RPC),
+// "telegram" (inline-button callbacks), "ctl" (custos CLI), and "surface"
+// (door APPROVE/DENY). #370 replaced logResolution's old default-USER
+// classifier with this list; everything not named here — "hub", "timer",
+// "shutdown", "listener_closed", "device" — is machine-resolved.
+var userVerdictSources = map[string]bool{
+	"custos": true, "web": true, "telegram": true, "ctl": true, "surface": true,
+}
+
+// isUserVerdict reports whether a terminal record names a human verdict:
+// a verdict reason (ok|denied) arriving on a channel that carries taps.
+// The channel alone is not enough (#370): a turn-cancel stamp arrives on
+// the web channel with reason "cancelled", and custody lock, credential
+// revoke, and flow teardown stamps arrive on "custos" — none of those is
+// a judgement on the card's merits, so only the verdict reasons print
+// USER-*.
+func isUserVerdict(source, reason string) bool {
+	return userVerdictSources[source] && (reason == "ok" || reason == "denied")
+}
+
 // logResolution gives every approval terminal state one unambiguous log
-// line, distinguishing a human's tap (source "custos": the actual
-// approve/deny API call) from the hub resolving a card on its own
-// (source "hub"/"timer"/"shutdown": disconnected, timed out, repeat
-// policy, or hub teardown) — previously indistinguishable without reading
-// the per-session events.jsonl, since neither path logged anything.
+// line, distinguishing a human's tap (isUserVerdict: a verdict reason on
+// a human channel) from everything the hub resolves on its own (a stop
+// press, disconnect, timeout, repeat policy, lock, revoke, or teardown).
+// #370 inverted the classifier: the old one printed USER-* for every
+// source outside {hub,timer,shutdown}, so a cancel stamp (source "web")
+// and a listener disconnect (source "listener_closed") were journalled as
+// human verdicts with via=unknown.
 //
 // When the resolve carried server-derived device attribution
 // (CUSTOS-SPEC amendment v18) the human lines gain a
-// ` device_id=%s display_name=%q` suffix; AUTO-* lines (no human tap)
-// never do. Display text is logSanitize'd like every other field here —
-// display_name is an asserted label, never trusted raw into the log.
+// ` device_id=%s display_name=%q` suffix. AUTO-* lines print
+// ` via=%s` (and the same device suffix) only when the fan actually
+// names an origin channel — a device-originated stop (#370); an unknown
+// origin prints no via at all, never via=unknown. Display text is
+// logSanitize'd like every other field here — display_name is an asserted
+// label, never trusted raw into the log.
 func logResolution(id, sessionID, state, reason, source, via string, attr CustosAttribution) {
 	id, sessionID, reason = logSanitize(id), logSanitize(sessionID), logSanitize(reason)
-	switch source {
-	case "hub", "timer", "shutdown":
-		// #nosec G706 -- id/sessionID/reason are logSanitize'd above.
-		stdlog.Printf("approval %s (session %s): AUTO-%s reason=%s", id, sessionID, strings.ToUpper(state), reason)
-	default:
-		viaLabel := logSanitize(via)
+	viaLabel := logSanitize(via)
+	if isUserVerdict(source, reason) {
 		if viaLabel == "" {
 			viaLabel = "unknown"
 		}
@@ -706,6 +730,21 @@ func logResolution(id, sessionID, state, reason, source, via string, attr Custos
 		}
 		// #nosec G706 -- id/sessionID/viaLabel are logSanitize'd above.
 		stdlog.Printf("approval %s (session %s): USER-%s via=%s", id, sessionID, strings.ToUpper(state), viaLabel)
+		return
+	}
+	switch {
+	case viaLabel != "" && attr.DeviceID != "":
+		// #nosec G706 -- id/sessionID/viaLabel and both attribution fields are logSanitize'd here.
+		stdlog.Printf("approval %s (session %s): AUTO-%s reason=%s via=%s device_id=%s display_name=%q",
+			id, sessionID, strings.ToUpper(state), reason, viaLabel,
+			logSanitize(attr.DeviceID), logSanitize(attr.DisplayName))
+	case viaLabel != "":
+		// #nosec G706 -- id/sessionID/viaLabel are logSanitize'd above.
+		stdlog.Printf("approval %s (session %s): AUTO-%s reason=%s via=%s",
+			id, sessionID, strings.ToUpper(state), reason, viaLabel)
+	default:
+		// #nosec G706 -- id/sessionID/reason are logSanitize'd above.
+		stdlog.Printf("approval %s (session %s): AUTO-%s reason=%s", id, sessionID, strings.ToUpper(state), reason)
 	}
 }
 
@@ -1192,10 +1231,21 @@ func (h *ApprovalHub) SettleCustosLocked(source string) int {
 	return len(settled)
 }
 
+// CancelOrigin names the channel a turn stop arrived on so the approvals
+// stamped by that stop can attribute it in the journal (#370). Via is a
+// verdict-wire channel name ("web", "device", "telegram") or "" when the
+// caller has no channel at all (legacy callers): an AUTO line then prints
+// no via, never via=unknown. Attr is the v18 device attribution, supplied
+// only for stops carried by a device-bound credential.
+type CancelOrigin struct {
+	Via  string
+	Attr CustosAttribution
+}
+
 // DenyAllFor denies every pending approval of a session unconditionally
 // (reason carries the cause, e.g. "cancelled"; source "hub").
 func (h *ApprovalHub) DenyAllFor(sessionID, reason string) {
-	h.denyAllFor(sessionID, reason, "hub", true)
+	h.denyAllFor(sessionID, reason, "hub", true, CancelOrigin{})
 }
 
 // CancelAllFor denies every pending approval of a cancelled turn (A5):
@@ -1203,7 +1253,7 @@ func (h *ApprovalHub) DenyAllFor(sessionID, reason string) {
 // cancelling surface. Releases waiters with a denial — Hub.Cancel uses
 // MarkCancelledFor instead; see its comment.
 func (h *ApprovalHub) CancelAllFor(sessionID, source string) {
-	h.denyAllFor(sessionID, "cancelled", source, true)
+	h.denyAllFor(sessionID, "cancelled", source, true, CancelOrigin{})
 }
 
 // MarkCancelledFor stamps every pending approval of a cancelled turn
@@ -1214,11 +1264,15 @@ func (h *ApprovalHub) CancelAllFor(sessionID, source string) {
 // engine exits via that context instead. Stamping FIRST also wins the
 // record race against the teardown's deny(disconnected), fixing the
 // mislabeled-cause bug (#81).
-func (h *ApprovalHub) MarkCancelledFor(sessionID, source string) {
-	h.denyAllFor(sessionID, "cancelled", source, false)
+//
+// origin names the channel the stop arrived on (#370): the stamp keeps
+// the caller's stored source untouched, and only the journal line gains
+// the origin via/attribution.
+func (h *ApprovalHub) MarkCancelledFor(sessionID, source string, origin CancelOrigin) {
+	h.denyAllFor(sessionID, "cancelled", source, false, origin)
 }
 
-func (h *ApprovalHub) denyAllFor(sessionID, reason, source string, release bool) {
+func (h *ApprovalHub) denyAllFor(sessionID, reason, source string, release bool, origin CancelOrigin) {
 	h.mu.Lock()
 	now := h.nowLocked()
 	var fired [][3]string
@@ -1235,7 +1289,11 @@ func (h *ApprovalHub) denyAllFor(sessionID, reason, source string, release bool)
 	}
 	h.mu.Unlock()
 	for _, f := range fired {
-		h.fanTerminal(f[0], sessionID, f[1], f[2], source)
+		// The origin rides only into the journal. mapTerminalToGone names
+		// a cancelled card by reason alone, so the door wire stays
+		// byte-identical; the MCP-add audit reads via only for cards
+		// registered outside any session, which this sweep never reaches.
+		h.fanTerminalViaAttributed(f[0], sessionID, f[1], f[2], source, origin.Via, origin.Attr)
 	}
 }
 

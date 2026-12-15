@@ -547,7 +547,13 @@ func (s *Server) rpcSessionsCancel(_ context.Context, conn *RPCConn, req *RPCReq
 		_ = conn.SendError(*req.ID, "no turn in flight", "no_turn_in_flight", nil)
 		return
 	}
-	if s.Hub != nil && s.Hub.CancelTurn(params.ID, params.TurnID) {
+	// #370: derive the stop's channel from the connection, exactly like
+	// the custody resolve does — never from params.
+	origin := CancelOrigin{Via: viaForKind(conn.callerKind)}
+	if origin.Via == viaDevice {
+		origin.Attr = s.resolveAttribution(conn.callerDeviceID, conn.upgradeUserAgent)
+	}
+	if s.Hub != nil && s.Hub.CancelTurn(params.ID, params.TurnID, origin) {
 		_ = conn.SendResult(*req.ID, map[string]any{"ok": true})
 		return
 	}

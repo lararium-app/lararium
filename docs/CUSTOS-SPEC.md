@@ -196,6 +196,13 @@ approval journal mirrors the attribution: a settled turn card whose
 verdict carried one appends ` device_id=<slug> display_name=%q` to its
 `USER-APPROVED`/`USER-DENIED` line only — `AUTO-*` lines are unchanged.
 Hub journal lines remain journal, never custody ledger.
+#370 pins the sibling rule: a turn stop or channel teardown is never a
+verdict — its stamped card journals `AUTO-DENIED reason=cancelled` (or
+`reason=disconnected`), appending ` via=<channel>` and the same
+` device_id=%s display_name=%q` tail only when the stop's credential
+proved a channel or device; `USER-*` stays reserved for human verdicts
+(reason `ok`/`denied` on a human channel), and an unattributed `AUTO-*`
+line prints no `via` at all — never `via=unknown`.
 **Deployment note:** upgrade `custosd` before `hearthd`; a tailed
 `MCP-PREAUTH` reaching a pre-v18 `custosd` answers `ERR bad_request`
 without recording anything, and the v18 door client retries ONCE

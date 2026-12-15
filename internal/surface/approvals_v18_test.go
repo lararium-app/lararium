@@ -55,12 +55,17 @@ func TestV18_LogResolutionAttribution(t *testing.T) {
 		t.Fatalf("device with empty display name = %q", emptyName)
 	}
 
-	// AUTO-* lines never carry attribution, even if one were passed.
+	// #370 changed this pin: AUTO-* lines now carry the origin channel
+	// and device suffix when the fan supplies them (a device-originated
+	// stop journals AUTO-DENIED reason=cancelled via=device ...). No
+	// internal AUTO path passes an origin except the attributed cancel;
+	// a USER line remains impossible for a machine source like "timer".
 	auto := captureStdlog(t, func() {
 		logResolution("a_1", "s1", "timed_out", "timed_out", "timer", "device", attr)
 	})
-	if !strings.Contains(auto, "AUTO-TIMED_OUT") || strings.Contains(auto, "device_id=") {
-		t.Fatalf("AUTO line must stay unchanged: %q", auto)
+	if !strings.Contains(auto, "AUTO-TIMED_OUT reason=timed_out via=device device_id=phone-1") ||
+		strings.Contains(auto, "USER-") {
+		t.Fatalf("AUTO line with a supplied origin = %q", auto)
 	}
 
 	// Control characters must not forge a second journal line.

@@ -347,9 +347,10 @@ func (h *Hub) Shutdown() {
 
 // Cancel aborts the running turn for the session, if any. This is the
 // legacy session-scoped form; wire callers learned of turn identity use
-// CancelTurn with the id from turn_start (#345).
+// CancelTurn with the id from turn_start (#345). A zero origin names no
+// channel, so cancelled approvals print no via (#370).
 func (h *Hub) Cancel(sessionID string) bool {
-	return h.CancelTurn(sessionID, "")
+	return h.CancelTurn(sessionID, "", CancelOrigin{})
 }
 
 // CancelTurn is Cancel with an optional turn identity (#345). With a
@@ -357,14 +358,20 @@ func (h *Hub) Cancel(sessionID string) bool {
 // a stale cancel from a previous turn answers false and can never kill a
 // newly-acquired turn (the duplicate-card cascade of #345/#348 starts
 // here). An empty turnID keeps the legacy session-scoped behaviour for
-// clients that predate turn_start.
+// clients that predate turn_start. origin names the channel the stop
+// arrived on (#370) so the approvals it stamps journal as
+// AUTO-DENIED reason=cancelled via=<origin>; an empty origin prints no
+// via. The stamped record keeps the legacy "web" source unchanged: the
+// §6 audit never reads a cancelled turn's record (a cancelled turn
+// writes no audit line at all), and the door GONE frame names a
+// cancelled card by reason alone.
 //
 // Per SURFACE-SPEC §5 (A5): every approval still pending on that turn
 // resolves to denied (internal cause "cancelled") BEFORE the turn's own
 // cancellation, so no approval can outlive its turn and a late decision
 // POST answers 410. Like every cancelled turn no audit record is written
 // — the tool never ran, and the absence of a tool_result IS the record.
-func (h *Hub) CancelTurn(sessionID, turnID string) bool {
+func (h *Hub) CancelTurn(sessionID, turnID string, origin CancelOrigin) bool {
 	// The turn handle is snapshotted under h.mu, but the fan-out and
 	// cancellation run OUTSIDE it: CancelAllFor fires the bridge's
 	// terminal hook, whose Telegram card edit can take ~15 s — holding
@@ -392,7 +399,7 @@ func (h *Hub) CancelTurn(sessionID, turnID string) bool {
 	// Fan-out still runs without holding h.mu (the 15 s card-edit caveat
 	// above); a turn that completed before we looked makes both calls
 	// no-ops.
-	h.ap.MarkCancelledFor(sessionID, "web")
+	h.ap.MarkCancelledFor(sessionID, "web", origin)
 	t.cancel()
 	return true
 }

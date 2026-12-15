@@ -1575,13 +1575,13 @@ func TestCancelTurnScopeRejectsStaleID(t *testing.T) {
 		t.Fatal("running turn carries no id")
 	}
 
-	if hub.CancelTurn("main", "t_stale0000") {
+	if hub.CancelTurn("main", "t_stale0000", CancelOrigin{}) {
 		t.Fatal("cancel with stale turn id must return false")
 	}
 	if !hub.InFlight("main") {
 		t.Fatal("stale cancel must leave the running turn untouched")
 	}
-	if !hub.CancelTurn("main", id) {
+	if !hub.CancelTurn("main", id, CancelOrigin{}) {
 		t.Fatal("cancel with matching turn id must succeed")
 	}
 
