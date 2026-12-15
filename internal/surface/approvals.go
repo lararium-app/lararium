@@ -301,6 +301,25 @@ func (h *ApprovalHub) SetBridgeTimeout(d time.Duration) {
 	h.bridgeTimeout = d
 }
 
+// SetApprovalTimeout updates the interactive approval window used by
+// cards minted from now on (CUSTOS-SPEC amendment v19, issue #371).
+// In-flight cards are untouched: their timers are already armed with the
+// window they were minted with, and this method never re-arms them —
+// no silent extension, no early denial.
+func (h *ApprovalHub) SetApprovalTimeout(d time.Duration) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.timeout = d
+}
+
+// ApprovalTimeout reports the current interactive approval window — the
+// value cards minted right now will carry (amendment v19).
+func (h *ApprovalHub) ApprovalTimeout() time.Duration {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.timeout
+}
+
 // SetFanout installs the outbound subscriber (nil detaches).
 func (h *ApprovalHub) SetFanout(f ApprovalFanout) {
 	h.mu.Lock()

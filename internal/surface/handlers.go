@@ -78,7 +78,17 @@ type Server struct {
 	// ProfileAudit is an optional audit callback invoked after profile.configure
 	// applies one or more persona file edits (actor, field names, byte deltas only).
 	ProfileAudit func(actor string, changes []ProfileAuditChange)
-	profileMu    sync.Mutex
+	// Settings is the persisted runtime-setting overlay (settings.json in the
+	// hearth home) backing /v1/settings/approvals (CUSTOS-SPEC amendment v19,
+	// issue #371). nil means no persistence: GET still answers the
+	// config/default tiers; PUT answers 503.
+	Settings *SettingsStore
+	// ApprovalWindowAudit is an optional audit callback invoked after an
+	// accepted approval-window change (amendment v19): the old and new
+	// windows, the channel derived from the credential binding, and the
+	// server-derived attribution. Wiring lives in cmd/hearthd.
+	ApprovalWindowAudit func(oldWindow, newWindow time.Duration, via string, attr CustosAttribution)
+	profileMu           sync.Mutex
 	// HearthName is the display name served on /v1/health; empty resolves to
 	// the hostname label.
 	HearthName string

@@ -663,8 +663,10 @@ func serve(cfgPath string) {
 	// System prompt (validated by Hub per-session)
 	requireSystemPrompt(home)
 
-	// ApprovalHub and Hub
-	ap := surface.NewApprovalHub(cfg.Serve.ApprovalTimeout)
+	// ApprovalHub and Hub. The approval window is the amendment v19
+	// precedence chain: persisted runtime value (settings.json) > YAML
+	// serve.approval_timeout > 5-minute default.
+	settingsStore, ap := settingsAndApprovalHub(home, cfg.Serve)
 	hub := surface.NewHub(cfg.Serve, home, cfg.Hearth.MaxTokens, cfg.Hearth.CompactionTriggerPct, tools, rt, ap)
 	hub.AttachKeys(keyReg)
 	hub.MaxToolCalls = cfg.Hearth.MaxToolCallsPerTurn
@@ -682,6 +684,10 @@ func serve(cfgPath string) {
 		Enroll:            openEnrollStore(home),
 		DeviceAutoApprove: cfg.Devices.IsAutoApprove(),
 		HearthName:        cfg.Hearth.Name,
+		Settings:          settingsStore,
+		// Amendment v19: accepted approval-window changes append their
+		// approval_timeout_changed row to the custody audit ledger.
+		ApprovalWindowAudit: newApprovalWindowAuditHook(home),
 	}
 	stopModelCat := wireModelCatalogAndProfile(srv, home, cfg, kp, rt, byName)
 	// Issue #128: turn-approval cards (web chat + MCP rail) become visible
@@ -747,6 +753,35 @@ func serve(cfgPath string) {
 	}
 	sock.Close()
 	stopBridge()
+}
+
+// newApprovalWindowAuditHook wires the amendment v19 custody audit row
+// (approval_timeout_changed) for accepted approval-window changes. It
+// follows the profile_configured precedent: hearthd appends directly to
+// its custody audit ledger — the same flock-serialized, tail-chained
+// writer the device rails kinds use — so no new cross-binary wire is
+// introduced. actor stays "surface"; via/device fields carry the v18
+// credential-binding attribution the surface derived server-side.
+func newApprovalWindowAuditHook(home string) func(oldWindow, newWindow time.Duration, via string, attr surface.CustosAttribution) {
+	al := custos.NewAuditLogger(filepath.Join(home, "custos"))
+	return func(oldWindow, newWindow time.Duration, via string, attr surface.CustosAttribution) {
+		_ = al.Append(custos.AuditRecord{
+			Kind:        surface.AuditKindApprovalTimeoutChanged,
+			Actor:       "surface",
+			Via:         via,
+			DeviceID:    attr.DeviceID,
+			DisplayName: attr.DisplayName,
+			Reason:      fmt.Sprintf("%ds->%ds", int(oldWindow/time.Second), int(newWindow/time.Second)),
+		})
+	}
+}
+
+// settingsAndApprovalHub opens the persisted runtime-settings overlay in
+// the hearth home and builds the ApprovalHub seeded by the amendment v19
+// precedence chain (persisted > YAML serve.approval_timeout > default).
+func settingsAndApprovalHub(home string, serveCfg surface.ServeConfig) (*surface.SettingsStore, *surface.ApprovalHub) {
+	settings := surface.OpenSettingsStore(filepath.Join(home, "settings.json"))
+	return settings, surface.NewApprovalHub(surface.EffectiveApprovalTimeout(settings, serveCfg))
 }
 
 func newProfileAuditHook(home string) func(actor string, changes []surface.ProfileAuditChange) {

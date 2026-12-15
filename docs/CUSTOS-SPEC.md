@@ -205,6 +205,61 @@ approval. The frozen `via` enum and the §6 `source`/`actor` vocabularies
 are not restated and not widened by this amendment. Everything else:
 unchanged.
 
+**Amendment v19 (2026-12-14, #371 runtime approval window): the
+approval window as a persisted runtime setting.** The interactive
+approval window (the `serve.approval_timeout` rank of the A6/A9 timeout
+selection — web/device cards; the Telegram-only `nuntius.approval_timeout`
+bridge rank is NOT touched) becomes owner-adjustable at runtime:
+
+- **API.** `GET /v1/settings/approvals` answers
+  `{"approval_timeout_seconds":N,"min":60,"max":3600,"source":S}` where
+  `S` is `persisted | config | default` naming the precedence tier the
+  value came from (`config` only when `serve.approval_timeout` was set
+  explicitly in `lararium.yaml`). `PUT /v1/settings/approvals` with body
+  `{"approval_timeout_seconds":N}` answers 200 with the same shape and
+  `source: "persisted"`. `N` outside the **closed** interval
+  [60, 3600] is a 400 whose body echoes the clamp
+  (`{"error":…,"min":60,"max":3600}`) — the value is rejected, never
+  silently clamped; a missing field, a non-integer value, or a malformed
+  body is a 400; other methods are a 405. Auth is the ordinary `/v1/`
+  bearer gate: any valid credential may act.
+- **Persistence and precedence.** An accepted change persists to
+  `<hearth home>/settings.json` (mode 0600, atomic temp/fsync/rename,
+  same writer shape as the token store) and the daemon loads it at
+  startup. Boot precedence is **persisted > `serve.approval_timeout` >
+  the 5-minute default**; the YAML value remains the seed the persisted
+  overlay overrides.
+- **New cards only.** The change applies to approval cards minted after
+  it; a card already pending keeps the deadline it was minted with —
+  no re-arming, no silent extension, no early denial. An explicit
+  per-card timeout passed by the minting path still wins over the hub
+  default, unchanged. Implemented
+  `surface.ApprovalHub.SetApprovalTimeout` (mint-time read, never
+  retroactive).
+- **Turn ceiling follows.** The engine deadline bounding a turn is
+  `max(serve.turn_timeout, current approval window + 5 min slack)` —
+  choosing 15 minutes must not mean the containing turn dies at the old
+  10-minute ceiling; `serve.turn_timeout` still wins when larger. One
+  helper (`surface.Hub.engineTimeout`) backs all three turn entry
+  points (web SSE, headless, RPC).
+- **Auditability.** Every accepted change writes one hearthd journal
+  line and one custody audit row. The journal line is
+  `approval_timeout changed <old>s-><new>s via=<via>` with
+  ` device_id=<id> display_name=%q` appended exactly when the acting
+  credential is device-bound (the v14/v18 rule: derived from the
+  credential binding, never from caller text; a forgotten device keeps
+  `device_id` with an empty display name; all fields sanitized). The
+  audit row is kind `approval_timeout_changed` (§8.1): `actor` stays
+  `surface`, `reason` carries `<old>s-><new>s`, and `via`, `device_id`,
+  `display_name` carry the same binding-derived attribution. Hearthd
+  appends it to its own custody audit ledger through the existing
+  chain-writer (the `profile_configured` precedent) — no new door verb
+  or cross-binary wire. The `AUTO-*` vs `USER-*` semantics of #356 are
+  unchanged; this line is neither — it names a setting change, not a
+  verdict.
+
+Everything else: unchanged.
+
 Specifies `custosd`, the credential daemon that sits between the agent
 and every secret: an encrypted vault, surrogate tokens instead of real
 credentials, a per-request policy engine sharing the existing approval
@@ -1355,7 +1410,13 @@ from the chain), `vault_mutation_superseded`, `stale_verdict`,
 field set only; in these kinds `cred` is the **config connector name**
 — control-plane identity, so catalog audits attribute even while the
 vault is sealed; env values are never recorded; `mcp_result_truncated`
-exists only on calls that actually shrank a response, MCP-SPEC §4.5).
+exists only on calls that actually shrank a response, MCP-SPEC §4.5),
+`approval_timeout_changed`
+(amendment v19, issue #371: an accepted runtime approval-window change;
+`reason` carries `<old>s-><new>s`, `actor` is `surface`, and `via`,
+`device_id`, `display_name` carry the v14/v18 credential-binding
+attribution — appended by hearthd to its own custody audit ledger under
+the chain-writer rule above, no door verb involved).
 **`worker_call_denied` reason set (frozen; erratum 2026-10-07 — the
 set shipped in v0.4.1 without appearing in this text):**
 `verdict` (policy says deny), `ask_timeout`, `too_many_asks`,
